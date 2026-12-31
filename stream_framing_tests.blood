@@ -1,0 +1,242 @@
+namespace clickhouse_blood
+
+priv fn stream_packet(protocol: Protocol, n: u64) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    if protocol is .Native {
+        write_varuint(mut out, SERVER_DATA)
+        write_string(mut out, "")
+    }
+    let block = Block {
+        rows: 1
+        columns: [Column { name: "x", type_name: "UInt8", values: [.UInt { value: n }] }]
+    }
+    write_block(mut out, block, if protocol is .Native { CLIENT_REVISION } else { 0 })?
+    out
+}
+
+// The peer sends the tail only from the callback. Waiting for the complete
+// response, or even the complete HTTP chunk, would hit the query deadline.
+@timeout(ms: 5000)
+test "stream visits a block before the rest of the response is sent" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        opts.query_timeout_ms = 750
+        let modes: Vec<str> = ["native", "native_chunked", "fixed", "chunked", "close"]
+        for mode in modes {
+            let client = connect(opts)?
+            defer client.close()
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            if mode.starts_with("native") {
+                client.protocol = .Native
+                client.revision = CLIENT_REVISION
+            }
+            let first = stream_packet(client.protocol, 1)?
+            let tail = stream_packet(client.protocol, 2)?
+            let size = first.len() + tail.len()
+            let reply = std.bytes.Bytes.new()
+            if mode.starts_with("native") {
+                write_varuint(mut tail, SERVER_ENDOFSTREAM)
+                if mode == "native_chunked" {
+                    client.chunk_recv = true
+                    reply.push_u32_le((size + 1).to_u32())
+                    tail.push_u32_le(0)
+                }
+            } else if mode == "fixed" {
+                reply.push_str("HTTP/1.1 200 OK\r\nContent-Length: $size\r\n\r\n")
+            } else if mode == "chunked" {
+                assert size == 22
+                reply.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n16;ext=test\r\n")
+                tail.push_str("\r\n0\r\nTrailer: value\r\n\r\n")
+            } else {
+                reply.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            }
+            reply.push_bytes(first.view_of())
+            std.sys.Net.send(peer, reply.view_of())?
+            let seen: u64 = 0
+            let _ = client.stream("SELECT 1") { block =>
+                seen += 1
+                assert block.columns[0].values[0].as_u64()? == seen
+                if seen == 1 {
+                    std.sys.Net.send(peer, tail.view_of())?
+                    if mode == "close" {
+                        std.sys.Net.shutdown_write(peer)?
+                    }
+                }
+                .Continue
+            }?
+            assert seen == 2
+            assert client.chunk_left == 0
+            assert !client.broken
+            assert client.closed == (mode == "close")
+            assert remaining(client) == 0
+        }
+    }
+}
+
+@timeout(ms: 3000)
+test "stream handles independent HTTP chunk, compression and block boundaries" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.with_compression(Options.local_http(), true)
+        opts.port = std.sys.Net.local_port(listener)?
+        let client = connect(opts)?
+        defer client.close()
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let blocks = stream_packet(.Http, 1)?
+        let second = stream_packet(.Http, 2)?
+        blocks.push_bytes(second.view_of())
+        let bytes = blocks.view_of()
+        let frames = [
+            compress_frame(METHOD_LZ4, bytes[0..3])?,
+            compress_frame(METHOD_ZSTD, bytes[3..19])?,
+            compress_frame(METHOD_NONE, bytes[19..bytes.len()])?
+        ]
+        let response = std.bytes.Bytes.new()
+        response.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        for frame in frames {
+            for b in frame {
+                response.push_str("1\r\n")
+                response.push_byte(b)
+                response.push_str("\r\n")
+            }
+        }
+        response.push_str("0\r\nX-Total: 2\r\n\r\n")
+        std.sys.Net.send(peer, response.view_of())?
+        let seen: u64 = 0
+        let _ = client.stream("SELECT 1") { block =>
+            seen += 1
+            assert block.columns[0].values[0].as_u64()? == seen
+            .Continue
+        }?
+        assert seen == 2
+        assert !client.closed
+        assert !client.broken
+        assert remaining(client) == 0
+    }
+}
+
+@timeout(ms: 3000)
+test "stream reports errors after a delivered block even when draining" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        let protocols: Vec<Protocol> = [.Native, .Http]
+        for protocol in protocols {
+            let client = connect(opts)?
+            defer client.close()
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            client.protocol = protocol
+            client.revision = CLIENT_REVISION
+            let first = stream_packet(protocol, 1)?
+            let reply = std.bytes.Bytes.new()
+            if protocol is .Native {
+                reply.push_bytes(first.view_of())
+                write_varuint(mut reply, SERVER_EXCEPTION)
+                reply.push_u32_le(42)
+                write_string(mut reply, "DB::Exception")
+                write_string(mut reply, "late server error")
+                write_string(mut reply, "")
+                reply.push_byte(0)
+            } else {
+                reply.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n")
+                reply.push_bytes(first.view_of())
+                reply.push_str("\r\n0\r\nUnfinished trailer")
+            }
+            std.sys.Net.send(peer, reply.view_of())?
+            std.sys.Net.shutdown_write(peer)?
+            let calls: u64 = 0
+            let result = try client.stream("SELECT 1") { _block =>
+                calls += 1
+                .Stop
+            }
+            assert calls == 1
+            assert client.deadline_ns == 0
+            if protocol is .Native {
+                assert result is .Err(.Server { code: 42, .. })
+                assert !client.broken
+            } else {
+                assert result.is_err()
+                assert client.broken
+            }
+        }
+    }
+}
+
+@timeout(ms: 3000)
+test "stream waits for subsequent blocks under the deadline unless cancelled" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        opts.query_timeout_ms = 50
+        let actions: Vec<StreamControl> = [.Continue, .Stop, .Cancel]
+        for action in actions {
+            let client = connect(opts)?
+            defer client.close()
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let block = stream_packet(.Http, 1)?
+            let reply = std.bytes.Bytes.new()
+            reply.push_str("HTTP/1.1 200 OK\r\nContent-Length: 22\r\n\r\n")
+            reply.push_bytes(block.view_of())
+            std.sys.Net.send(peer, reply.view_of())?
+            let calls: u64 = 0
+            let result = try client.stream("SELECT 1") { _block =>
+                calls += 1
+                action
+            }
+            assert calls == 1
+            if action is .Cancel {
+                assert result.is_ok()
+            } else {
+                assert result is .Err(.Timeout { .. })
+            }
+            assert client.broken
+            assert client.deadline_ns == 0
+        }
+    }
+}
+
+@timeout(ms: 3000)
+test "stream rejects incomplete or corrupt compressed HTTP responses" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.with_compression(Options.local_http(), true)
+        opts.port = std.sys.Net.local_port(listener)?
+        let block = stream_packet(.Http, 9)?
+        let frame = compress_frame(METHOD_LZ4, block.view_of())?
+        frame[0] = frame[0] ^ 1
+        let sizes: Vec<u64> = [10, frame.len() - 1, frame.len()]
+        for n in sizes {
+            let client = connect(opts)?
+            defer client.close()
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let response = std.bytes.Bytes.new()
+            response.push_str("HTTP/1.1 200 OK\r\nContent-Length: $n\r\n\r\n")
+            response.push_bytes(frame.view_of()[0..n])
+            std.sys.Net.send(peer, response.view_of())?
+            let calls: u64 = 0
+            let failed = try client.stream("SELECT 1") { _block =>
+                calls += 1
+                .Continue
+            }
+            assert calls == 0
+            assert failed is .Err(.Decode { .. })
+            assert client.broken
+            assert !client.compress_in
+            assert client.deadline_ns == 0
+        }
+    }
+}

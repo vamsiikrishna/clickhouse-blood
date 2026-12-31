@@ -1,0 +1,40 @@
+namespace clickhouse_blood
+
+/// Driver error. Server exceptions keep the ClickHouse code and message.
+@derive(std.Show)
+pub enum Error {
+    Io { message: str }
+    Timeout { message: str }
+    Protocol { message: str }
+    Decode { message: str }
+    Auth { message: str }
+    Server { code: i32, name: str, message: str }
+    Unsupported { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.Io { message } => message.clone()
+        Error.Timeout { message } => message.clone()
+        Error.Protocol { message } => message.clone()
+        Error.Decode { message } => message.clone()
+        Error.Auth { message } => message.clone()
+        Error.Server { code, name, message } => {
+            let out = "ClickHouse error $code ($name): $message"
+            out
+        }
+        Error.Unsupported { message } => message.clone()
+    }
+}
+
+pub fn io_error(e: std.sys.IoError) -> Error {
+    .Io { message: "io error on ${e.path}" }
+}
+
+pub fn decode_error(message: str) -> Error {
+    .Decode { message: message.clone() }
+}
+
+pub fn protocol_error(message: str) -> Error {
+    .Protocol { message: message.clone() }
+}

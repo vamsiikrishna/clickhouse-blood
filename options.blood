@@ -1,0 +1,203 @@
+namespace clickhouse_blood
+
+@derive(Copy)
+pub enum Protocol {
+    Native
+    Http
+}
+
+pub struct Endpoint {
+    pub host: str
+    pub port: u16
+}
+
+pub struct Options {
+    pub host: str
+    pub port: u16
+    pub hosts: Vec<Endpoint>
+    pub database: str
+    pub user: str
+    pub password: str
+    pub protocol: Protocol
+    pub connect_timeout_ms: u64
+    pub query_timeout_ms: u64
+    pub retry_attempts: u64
+    pub secure: bool
+    pub compression: bool
+    pub settings: Vec<Setting>
+    pub session_id: str
+    pub session_timeout_s: u64
+    pub tls_ca_file: str
+    pub tls_server_name: str
+}
+
+priv fn copy_hosts(hosts: Vec<Endpoint>) -> Vec<Endpoint> {
+    let out: Vec<Endpoint> = []
+    for host in hosts {
+        out.push(Endpoint { host: host.host.clone(), port: host.port })
+    }
+    out
+}
+
+pub fn Options.local_native() -> Options {
+    Options {
+        host: "127.0.0.1"
+        port: 9000
+        hosts: []
+        database: "default"
+        user: "default"
+        password: "clickhouse"
+        protocol: .Native
+        connect_timeout_ms: 5000
+        query_timeout_ms: 30000
+        retry_attempts: 3
+        secure: false
+        compression: false
+        settings: []
+        session_id: ""
+        session_timeout_s: 60
+        tls_ca_file: ""
+        tls_server_name: ""
+    }
+}
+
+pub fn Options.local_http() -> Options {
+    Options {
+        host: "127.0.0.1"
+        port: 8123
+        hosts: []
+        database: "default"
+        user: "default"
+        password: "clickhouse"
+        protocol: .Http
+        connect_timeout_ms: 5000
+        query_timeout_ms: 30000
+        retry_attempts: 3
+        secure: false
+        compression: false
+        settings: []
+        session_id: ""
+        session_timeout_s: 60
+        tls_ca_file: ""
+        tls_server_name: ""
+    }
+}
+
+pub fn Options.with_auth(opts: Options, user: str, password: str) -> Options {
+    Options {
+        host: opts.host.clone()
+        port: opts.port
+        hosts: copy_hosts(opts.hosts)
+        database: opts.database.clone()
+        user: user.clone()
+        password: password.clone()
+        protocol: opts.protocol
+        connect_timeout_ms: opts.connect_timeout_ms
+        query_timeout_ms: opts.query_timeout_ms
+        retry_attempts: opts.retry_attempts
+        secure: opts.secure
+        compression: opts.compression
+        settings: opts.settings.clone()
+        session_id: opts.session_id.clone()
+        session_timeout_s: opts.session_timeout_s
+        tls_ca_file: opts.tls_ca_file.clone()
+        tls_server_name: opts.tls_server_name.clone()
+    }
+}
+
+pub fn Options.with_compression(opts: Options, compression: bool) -> Options {
+    Options {
+        host: opts.host.clone()
+        port: opts.port
+        hosts: copy_hosts(opts.hosts)
+        database: opts.database.clone()
+        user: opts.user.clone()
+        password: opts.password.clone()
+        protocol: opts.protocol
+        connect_timeout_ms: opts.connect_timeout_ms
+        query_timeout_ms: opts.query_timeout_ms
+        retry_attempts: opts.retry_attempts
+        secure: opts.secure
+        compression: compression
+        settings: opts.settings.clone()
+        session_id: opts.session_id.clone()
+        session_timeout_s: opts.session_timeout_s
+        tls_ca_file: opts.tls_ca_file.clone()
+        tls_server_name: opts.tls_server_name.clone()
+    }
+}
+
+pub fn Options.with_session(opts: Options, session_id: str, session_timeout_s: u64) -> Options {
+    Options {
+        host: opts.host.clone()
+        port: opts.port
+        hosts: copy_hosts(opts.hosts)
+        database: opts.database.clone()
+        user: opts.user.clone()
+        password: opts.password.clone()
+        protocol: opts.protocol
+        connect_timeout_ms: opts.connect_timeout_ms
+        query_timeout_ms: opts.query_timeout_ms
+        retry_attempts: opts.retry_attempts
+        secure: opts.secure
+        compression: opts.compression
+        settings: opts.settings.clone()
+        session_id: session_id.clone()
+        session_timeout_s: if session_timeout_s == 0 { 60 } else { session_timeout_s }
+        tls_ca_file: opts.tls_ca_file.clone()
+        tls_server_name: opts.tls_server_name.clone()
+    }
+}
+
+pub fn Options.with_tls(opts: Options, ca_file: str, server_name: str) -> Options {
+    Options {
+        host: opts.host.clone()
+        port: opts.port
+        hosts: copy_hosts(opts.hosts)
+        database: opts.database.clone()
+        user: opts.user.clone()
+        password: opts.password.clone()
+        protocol: opts.protocol
+        connect_timeout_ms: opts.connect_timeout_ms
+        query_timeout_ms: opts.query_timeout_ms
+        retry_attempts: opts.retry_attempts
+        secure: true
+        compression: opts.compression
+        settings: opts.settings.clone()
+        session_id: opts.session_id.clone()
+        session_timeout_s: opts.session_timeout_s
+        tls_ca_file: ca_file.clone()
+        tls_server_name: server_name.clone()
+    }
+}
+
+pub fn Options.with_hosts(opts: Options, hosts: Vec<Endpoint>) -> Options {
+    let first = hosts.get_cloned(0)
+    let host = match first {
+        .Some(endpoint) => endpoint.host.clone()
+        .None => opts.host.clone()
+    }
+    let port = match first {
+        .Some(endpoint) => endpoint.port
+        .None => opts.port
+    }
+    Options {
+        host: host
+        port: port
+        hosts: copy_hosts(hosts)
+        database: opts.database.clone()
+        user: opts.user.clone()
+        password: opts.password.clone()
+        protocol: opts.protocol
+        connect_timeout_ms: opts.connect_timeout_ms
+        query_timeout_ms: opts.query_timeout_ms
+        retry_attempts: opts.retry_attempts
+        secure: opts.secure
+        compression: opts.compression
+        settings: opts.settings.clone()
+        session_id: opts.session_id.clone()
+        session_timeout_s: opts.session_timeout_s
+        tls_ca_file: opts.tls_ca_file.clone()
+        tls_server_name: opts.tls_server_name.clone()
+    }
+}

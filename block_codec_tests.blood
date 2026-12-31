@@ -1,0 +1,118 @@
+namespace clickhouse_blood
+
+test "write and read uncompressed block round trip" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let block = Block {
+            rows: 1
+            columns: [
+                Column { name: "id", type_name: "UInt64", values: [.UInt { value: 11 }] }
+                Column { name: "name", type_name: "String", values: [.Str { value: "bin" }] }
+            ]
+        }
+        let out = std.bytes.Bytes.new()
+        write_block(mut out, block, 54469)?
+        let client = connect(Options.local_native())?
+        defer client.close()
+        load_memory(mut client, out.view_of())
+        let got = read_block(mut client, 54469)?
+        begin_stream(mut client)
+        assert got.rows == 1
+        assert got.columns.len() == 2
+        let id = got.columns.get_cloned(0) ?? fail Error.Decode { message: "id" }
+        let name = got.columns.get_cloned(1) ?? fail Error.Decode { message: "name" }
+        assert (id.values.get_cloned(0) ?? fail Error.Decode { message: "idv" }).as_u64()? == 11
+        assert (name.values.get_cloned(0) ?? fail Error.Decode { message: "nv" }).as_str()? == "bin"
+        let expect: Vec<u8> = [
+            1, 0, 2, 255, 255, 255, 255, 0,
+            2, 1,
+            2, 105, 100,
+            6, 85, 73, 110, 116, 54, 52,
+            0,
+            11, 0, 0, 0, 0, 0, 0, 0,
+            4, 110, 97, 109, 101,
+            6, 83, 116, 114, 105, 110, 103,
+            0,
+            3, 98, 105, 110
+        ]
+        assert out.len() == expect.len()
+        loop (i: u64 = 0) {
+            if i == expect.len() {
+                break
+            }
+            assert out.view_of()[i] == expect[i]
+            continue(i + 1)
+        }
+    }
+}
+
+test "lowcardinality and map block round trip" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let block = Block {
+            rows: 2
+            columns: [
+                Column { name: "label", type_name: "LowCardinality(String)", values: [.Str { value: "a" }, .Str { value: "a" }] }
+                Column { name: "tags", type_name: "Map(String, UInt8)", values: [.Map { keys: [.Str { value: "k" }], values: [.UInt { value: 3 }] }, .Map { keys: [], values: [] }] }
+            ]
+        }
+        let out = std.bytes.Bytes.new()
+        write_block(mut out, block, 54469)?
+        let client = connect(Options.local_native())?
+        defer client.close()
+        load_memory(mut client, out.view_of())
+        let got = read_block(mut client, 54469)?
+        begin_stream(mut client)
+        assert got.rows == 2
+        let label = got.columns.get_cloned(0) ?? fail Error.Decode { message: "label" }
+        assert (label.values.get_cloned(0) ?? fail Error.Decode { message: "l0" }).as_str()? == "a"
+        assert (label.values.get_cloned(1) ?? fail Error.Decode { message: "l1" }).as_str()? == "a"
+        let tags = got.columns.get_cloned(1) ?? fail Error.Decode { message: "tags" }
+        let tag = tags.values.get_cloned(0) ?? fail Error.Decode { message: "t0" }
+        match tag {
+            Value.Map { keys, values } => {
+                assert keys.len() == 1
+                assert (keys.get_cloned(0) ?? fail Error.Decode { message: "k" }).as_str()? == "k"
+                assert (values.get_cloned(0) ?? fail Error.Decode { message: "v" }).as_u64()? == 3
+            }
+            Value.Null => fail Error.Decode { message: "map" }
+            Value.Bool { .. } => fail Error.Decode { message: "map" }
+            Value.UInt { .. } => fail Error.Decode { message: "map" }
+            Value.Int { .. } => fail Error.Decode { message: "map" }
+            Value.Float { .. } => fail Error.Decode { message: "map" }
+            Value.Str { .. } => fail Error.Decode { message: "map" }
+            Value.Bytes { .. } => fail Error.Decode { message: "map" }
+            Value.Array { .. } => fail Error.Decode { message: "map" }
+            Value.Tuple { .. } => fail Error.Decode { message: "map" }
+            Value.Decimal { .. } => fail Error.Decode { message: "map" }
+            Value.Json { .. } => fail Error.Decode { message: "map" }
+        }
+    }
+}
+
+priv fn values_equal(a: Value, b: Value) -> bool {
+    match a {
+        Value.Null => b is .Null
+        Value.Bool { value } => if b is .Bool { value: other } { value == other } else { false }
+        Value.UInt { value } => if b is .UInt { value: other } { value == other } else { false }
+        Value.Int { value } => if b is .Int { value: other } { value == other } else { false }
+        Value.Float { value } => if b is .Float { value: other } { value == other } else { false }
+        Value.Str { value } => if b is .Str { value: other } { value == other } else { false }
+        Value.Bytes { value } => if b is .Bytes { value: other } { value.view_of().eq(other.view_of()) } else { false }
+        Value.Array { values } => if b is .Array { values: other } { values_equal_list(values, other) } else { false }
+        Value.Tuple { values } => if b is .Tuple { values: other } { values_equal_list(values, other) } else { false }
+        Value.Map { keys, values } => if b is .Map { keys: other_keys, values: other_values } { values_equal_list(keys, other_keys) && values_equal_list(values, other_values) } else { false }
+        Value.Decimal { unscaled, scale } => if b is .Decimal { unscaled: other, scale: other_scale } { unscaled == other && scale == other_scale } else { false }
+        Value.Json { text } => if b is .Json { text: other } { text == other } else { false }
+    }
+}
+
+priv fn values_equal_list(a: Vec<Value>, b: Vec<Value>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !values_equal(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}

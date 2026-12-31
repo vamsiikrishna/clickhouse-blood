@@ -1,0 +1,110 @@
+namespace clickhouse_blood
+
+test "pool reuses clean selects and retires native temporary tables" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let pool = Pool.open(Options.local_native(), 1)
+        defer pool.close()
+        let first = pool.acquire()?
+        let selected = try first.query("select 1")
+        pool.release(move first)
+        assert selected.is_ok()
+        assert pool.idle.len_linear() == 1
+
+        let second = pool.acquire()?
+        let created = try second.exec("CREATE TEMPORARY TABLE pool_private AS SELECT 55 AS n")
+        let visible = try second.query("SELECT n FROM pool_private")
+        pool.release(move second)
+        assert created.is_ok()
+        assert visible.is_ok()
+        assert pool.idle.len_linear() == 0
+
+        let third = pool.acquire()?
+        defer third.close()
+        assert third.query("EXISTS TABLE pool_private")?.first_value()?.as_u64()? == 0
+    }
+}
+
+test "native session changes through query also retire the client" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let pool = Pool.open(Options.local_native(), 1)
+        defer pool.close()
+        let first = pool.acquire()?
+        let changed = try first.query("SET log_comment = 'private_pool_setting'")
+        pool.release(move first)
+        assert changed.is_ok()
+        assert pool.idle.len_linear() == 0
+        let second = pool.acquire()?
+        defer second.close()
+        assert second.query("SELECT getSetting('log_comment')")?.first_value()?.as_str()? != "private_pool_setting"
+    }
+}
+
+test "HTTP sessions belong to a single pool borrower" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let pool = Pool.open(Options.local_http(), 1)
+        defer pool.close()
+        let first = pool.acquire()?
+        let started = try first.start_session()
+        let created = try first.exec("CREATE TEMPORARY TABLE pool_http_private AS SELECT 55 AS n")
+        pool.release(move first)
+        assert started.is_ok()
+        assert created.is_ok()
+        assert pool.idle.len_linear() == 0
+        let second = pool.acquire()?
+        defer second.close()
+        assert second.session_id() == ""
+        assert second.query("EXISTS TABLE pool_http_private")?.first_value()?.as_u64()? == 0
+    }
+}
+
+test "pool refuses a shared HTTP session id" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let pool = Pool.open(Options.with_session(Options.local_http(), "shared", 60), 1)
+        defer pool.close()
+        let result = try pool.acquire()
+        match result {
+            .Ok(client) => {
+                client.close()
+                assert false
+            }
+            .Err(e) => assert e is .Protocol { .. }
+        }
+    }
+}
+
+test "pool discards foreign and broken clients" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let a = Pool.open(Options.local_native(), 2)
+        defer a.close()
+        let b = Pool.open(Options.local_native(), 2)
+        defer b.close()
+        let broken = b.acquire()?
+        mark_broken(mut broken)
+        b.release(move broken)
+        let foreign = a.acquire()?
+        b.release(move foreign)
+        assert b.idle.len_linear() == 0
+    }
+}
+
+@timeout(ms: 3000)
+test "pool replaces a client when the checkout ping announces close" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        let pool = Pool.open(move opts, 1)
+        defer pool.close()
+        let first = pool.acquire()?
+        pool.release(move first)
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let response = std.bytes.of_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nOk.\n")
+        std.sys.Net.send(peer, response.view_of())?
+        let next = pool.acquire()?
+        defer next.close()
+        assert !next.closed
+        assert !next.broken
+    }
+}

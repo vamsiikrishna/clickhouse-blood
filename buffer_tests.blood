@@ -1,0 +1,293 @@
+namespace clickhouse_blood
+
+// These tests use a local listener, so they do not need a ClickHouse server.
+
+priv fn patterned_bytes(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..n {
+        out.push_byte((i % 251).to_u8())
+    }
+    out
+}
+
+@timeout(ms: 3000)
+test "fixed width reads decode little endian and keep position on truncation" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        let client = connect(opts)?
+        defer client.close()
+
+        let data = std.bytes.Bytes.new()
+        data.push_byte(200)
+        data.push_u16_le(0xfedc)
+        data.push_u32_le(0xfedcba98)
+        data.push_u64_le(0xfedcba9876543210)
+        data.push_u32_le(std.u32.MAX)
+        data.push_u64_le(std.u64.MAX)
+        data.push_str("abc")
+        load_memory(mut client, data.view_of())
+
+        let a = read_u8(mut client)?
+        assert a == 200
+        let b = read_u16_le(mut client)?
+        assert b == 0xfedc
+        let d = read_u32_le(mut client)?
+        assert d == 0xfedcba98
+        let e = read_u64_le(mut client)?
+        assert e == 0xfedcba9876543210
+        let f = read_i32_le(mut client)?
+        assert f == -1
+        let g = read_i64_le(mut client)?
+        assert g == -1
+
+        let short32 = try read_u32_le(mut client)
+        assert short32 is .Err(.Decode { .. })
+        assert remaining(client) == 3
+        let short64 = try read_u64_le(mut client)
+        assert short64 is .Err(.Decode { .. })
+        let tail = read_exact(mut client, 3)?
+        assert std.text.from_utf8_lossy(tail.view_of()) == "abc"
+        let short16 = try read_u16_le(mut client)
+        assert short16 is .Err(.Decode { .. })
+        assert client.memory_only
+
+        let integers = std.bytes.Bytes.new()
+        for i in 0..4096u64 {
+            integers.push_u64_le(i)
+        }
+        load_memory(mut client, integers.view_of())
+        let before = std.perf.heap_allocs()
+        let sum: u64 = 0
+        for _ in 0..4096u64 {
+            sum += read_u64_le(mut client)?
+        }
+        let allocs = std.perf.heap_allocs() - before
+        assert sum == 8_386_560
+        assert allocs < 10
+    }
+}
+
+@timeout(ms: 3000)
+test "compaction waits until the consumed prefix covers the tail" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        let client = connect(opts)?
+        defer client.close()
+        let data = patterned_bytes(20_000)
+
+        client.buf.push_bytes(data.view_of())
+        let _ = read_exact(mut client, 9_999)?
+        assert client.pos == 9_999
+        assert client.buf.len() == 20_000
+        let next = read_u8(mut client)?
+        assert next == (9_999u64 % 251).to_u8()
+        assert client.pos == 0
+        assert client.buf.len() == 10_000
+        let after = read_u8(mut client)?
+        assert after == (10_000u64 % 251).to_u8()
+        let _ = read_exact(mut client, 9_999)?
+        assert client.pos == 0
+        assert client.buf.len() == 0
+
+        client.wire.push_bytes(data.view_of())
+        consume_wire(mut client, 9_999)
+        assert client.wire_pos == 9_999
+        consume_wire(mut client, 1)
+        assert client.wire_pos == 0
+        assert client.wire.len() == 10_000
+        assert client.wire.view_of()[0] == (10_000u64 % 251).to_u8()
+
+        // Memory buffers keep their consumed prefix until fully drained.
+        load_memory(mut client, data.view_of())
+        let _ = read_exact(mut client, 19_000)?
+        assert client.pos == 19_000
+        assert client.buf.len() == 20_000
+        let _ = read_exact(mut client, 1_000)?
+        assert client.pos == 0
+        assert client.buf.len() == 0
+    }
+}
+
+@timeout(ms: 3000)
+test "compressed reads straddle frames and stop at the block boundary" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        let client = connect(opts)?
+        defer client.close()
+
+        let data = std.bytes.Bytes.new()
+        data.push_u16_le(0x1234)
+        data.push_u32_le(0x89abcdef)
+        data.push_u64_le(0x0123456789abcdef)
+        data.push_byte(7)
+        let plain = data.view_of()
+        // Boundaries at 1, 4 and 9 split every multi-byte value.
+        let raw = std.bytes.Bytes.new()
+        let one = compress_frame(METHOD_NONE, plain[0..1])?
+        raw.push_bytes(one.view_of())
+        let two = compress_frame(METHOD_LZ4, plain[1..4])?
+        raw.push_bytes(two.view_of())
+        let three = compress_frame(METHOD_ZSTD, plain[4..9])?
+        raw.push_bytes(three.view_of())
+        let four = compress_frame(METHOD_NONE, plain[9..15])?
+        raw.push_bytes(four.view_of())
+        raw.push_str("next")
+
+        load_memory(mut client, raw.view_of())
+        begin_compress_in(mut client)
+        let a = read_u16_le(mut client)?
+        assert a == 0x1234
+        let b = read_u32_le(mut client)?
+        assert b == 0x89abcdef
+        let d = read_u64_le(mut client)?
+        assert d == 0x0123456789abcdef
+        let leftover = try end_compress_in(mut client)
+        assert leftover is .Err(.Decode { .. })
+        let e = read_u8(mut client)?
+        assert e == 7
+        end_compress_in(mut client)?
+        assert remaining(client) == 4
+        let next = read_exact(mut client, 4)?
+        assert std.text.from_utf8_lossy(next.view_of()) == "next"
+
+        // One read spanning every frame returns the original bytes.
+        load_memory(mut client, raw.view_of())
+        begin_compress_in(mut client)
+        let whole = read_exact(mut client, 15)?
+        for i in 0..plain.len() {
+            assert whole[i] == plain[i]
+        }
+        end_compress_in(mut client)?
+        assert remaining(client) == 4
+    }
+}
+
+@timeout(ms: 3000)
+test "compressed frames drop the consumed plaintext prefix" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        let client = connect(opts)?
+        defer client.close()
+
+        let data = patterned_bytes(9_010)
+        let plain = data.view_of()
+        let raw = std.bytes.Bytes.new()
+        let first = compress_frame(METHOD_LZ4, plain[0..9_000])?
+        raw.push_bytes(first.view_of())
+        let second = compress_frame(METHOD_LZ4, plain[9_000..9_010])?
+        raw.push_bytes(second.view_of())
+        load_memory(mut client, raw.view_of())
+        begin_compress_in(mut client)
+        let _ = read_exact(mut client, 8_998)?
+        let n = read_u32_le(mut client)?
+        assert n == u32_le_at(plain, 8_998)
+        assert client.plain.len() == 12
+        assert client.plain_pos == 4
+        let rest = read_exact(mut client, 8)?
+        assert rest[0] == plain[9_002]
+        assert rest[7] == plain[9_009]
+        end_compress_in(mut client)?
+        assert remaining(client) == 0
+    }
+}
+
+@timeout(ms: 3000)
+test "compressed reads reject truncated, corrupt and undersized frames" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        let client = connect(opts)?
+        defer client.close()
+
+        let data = patterned_bytes(16)
+        let frame = compress_frame(METHOD_NONE, data.view_of())?
+        let cuts: Vec<u64> = [10, 25, 40]
+        for cut in cuts {
+            load_memory(mut client, frame.view_of()[0..cut])
+            begin_compress_in(mut client)
+            let got = try read_u32_le(mut client)
+            assert got is .Err(.Decode { .. })
+        }
+
+        let corrupt = frame.clone()
+        corrupt[30] = 255
+        load_memory(mut client, corrupt.view_of())
+        begin_compress_in(mut client)
+        let bad_sum = try read_u32_le(mut client)
+        assert bad_sum is .Err(.Decode { .. })
+
+        let undersized = frame.clone()
+        undersized[17] = 8
+        load_memory(mut client, undersized.view_of())
+        begin_compress_in(mut client)
+        let bad_size = try read_u32_le(mut client)
+        assert bad_size is .Err(.Decode { .. })
+    }
+}
+
+@timeout(ms: 3000)
+test "chunked socket reads join split integers and report a closed peer" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        let client = connect(opts)?
+        defer client.close()
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+
+        let data = std.bytes.Bytes.new()
+        data.push_u64_le(0x0123456789abcdef)
+        data.push_u16_le(0xbeef)
+        let plain = data.view_of()
+        let framed = std.bytes.Bytes.new()
+        framed.push_u32_le(3)
+        framed.push_bytes(plain[0..3])
+        framed.push_u32_le(6)
+        framed.push_bytes(plain[3..9])
+        framed.push_u32_le(0)
+        framed.push_u32_le(1)
+        framed.push_bytes(plain[9..10])
+        std.sys.Net.send(peer, framed.view_of())?
+        std.sys.Net.shutdown_write(peer)?
+
+        enable_chunking(mut client, false, true)
+        let a = read_u64_le(mut client)?
+        assert a == 0x0123456789abcdef
+        let b = read_u16_le(mut client)?
+        assert b == 0xbeef
+        assert remaining(client) == 0
+        let closed = try read_u32_le(mut client)
+        assert closed is .Err(.Io { .. })
+    }
+}
+
+test "frame length checks reject short decoded output even with a valid checksum" {
+    let methods: Vec<u8> = [METHOD_LZ4, METHOD_ZSTD, METHOD_NONE]
+    for method in methods {
+        let frame = compress_frame(method, [97, 98, 99])?
+        // A four-byte maximum allows a three-byte payload through both codecs.
+        frame[21] = 4
+        let checksum = city_hash128_bytes(frame.view_of()[16..frame.len()])
+        for i in 0..16u64 {
+            frame[i] = checksum[i]
+        }
+        let decoded = try decompress_frame(frame.view_of())
+        assert decoded is .Err(.Decode { .. })
+    }
+}

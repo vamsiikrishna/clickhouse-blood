@@ -1,0 +1,10 @@
+namespace clickhouse_blood
+
+/// Library version string.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+test "version is set" {
+    assert version() == "0.1.0"
+}

@@ -1,0 +1,158 @@
+namespace clickhouse_blood
+
+priv fn same_bytes(a: [u8], b: Vec<u8>) -> bool {
+    values_equal(Value.Bytes { value: a.to_vec() }, Value.Bytes { value: b.clone() })
+}
+
+priv fn decode_column(bytes: [u8], type_name: str, rows: u64, string_offsets: bool) -> Vec<Value> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let client = connect(Options.local_native())?
+    defer client.close()
+    load_memory(mut client, bytes)
+    let values = read_column_values_layout(mut client, type_name, rows, CLIENT_REVISION, string_offsets)?
+    if remaining(client) != 0 {
+        fail .Decode { message: "trailing column bytes" }
+    }
+    values
+}
+
+// Round trips a one-column block through the HTTP, pre-offsets and offsets revisions.
+priv fn block_round_trips(type_name: str, values: Vec<Value>) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let client = connect(Options.local_native())?
+    defer client.close()
+    let block = Block {
+        rows: values.len()
+        columns: [Column { name: "s", type_name: type_name.clone(), values: values.clone() }]
+    }
+    let revisions: Vec<u64> = [0, 54469, 54492, CLIENT_REVISION]
+    for revision in revisions {
+        let out = std.bytes.Bytes.new()
+        write_block(mut out, block, revision)?
+        load_memory(mut client, out.view_of())
+        let got = read_block(mut client, revision)?
+        let col = got.columns.get_cloned(0) ?? fail .Decode { message: "column missing" }
+        if remaining(client) != 0 || !values_equal_list(col.values, values) {
+            return false
+        }
+    }
+    true
+}
+
+test "binary string writes raw bytes in both layouts" {
+    let values: Vec<Value> = [.Bytes { value: [255, 0] }, .Str { value: "a" }, .Str { value: "" }]
+    let legacy = std.bytes.Bytes.new()
+    write_column_values_layout(mut legacy, "String", values, CLIENT_REVISION, false)?
+    let expect_legacy: Vec<u8> = [2, 255, 0, 1, 97, 0]
+    assert same_bytes(legacy.view_of(), expect_legacy)
+
+    let offsets = std.bytes.Bytes.new()
+    write_column_values_layout(mut offsets, "String", values, CLIENT_REVISION, true)?
+    let expect_offsets: Vec<u8> = [
+        2, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0, 0, 0, 0,
+        255, 0, 97
+    ]
+    assert same_bytes(offsets.view_of(), expect_offsets)
+}
+
+test "binary string rejects non string values" {
+    let values: Vec<Value> = [.Int { value: 1 }]
+    let out = std.bytes.Bytes.new()
+    let legacy = try write_column_values_layout(mut out, "String", values, CLIENT_REVISION, false)
+    assert legacy.is_err()
+    let offsets = try write_column_values_layout(mut out, "String", values, CLIENT_REVISION, true)
+    assert offsets.is_err()
+}
+
+test "binary string decodes valid utf8 as str and the rest as bytes" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        // Valid text (including an encoded U+FFFD), then overlong, surrogate, truncated and out of range sequences.
+        let written: Vec<Value> = [
+            .Bytes { value: [] }
+            .Bytes { value: [195, 169] }
+            .Bytes { value: [239, 191, 189] }
+            .Bytes { value: [192, 128] }
+            .Bytes { value: [237, 160, 128] }
+            .Bytes { value: [97, 226, 130] }
+            .Bytes { value: [244, 144, 128, 128] }
+        ]
+        let expect: Vec<Value> = [
+            .Str { value: "" }
+            .Str { value: "é" }
+            .Str { value: "�" }
+            .Bytes { value: [192, 128] }
+            .Bytes { value: [237, 160, 128] }
+            .Bytes { value: [97, 226, 130] }
+            .Bytes { value: [244, 144, 128, 128] }
+        ]
+        let legacy = std.bytes.Bytes.new()
+        write_column_values_layout(mut legacy, "String", written, CLIENT_REVISION, false)?
+        let from_legacy = decode_column(legacy.view_of(), "String", written.len(), false)?
+        assert values_equal_list(from_legacy, expect)
+
+        let offsets = std.bytes.Bytes.new()
+        write_column_values_layout(mut offsets, "String", written, CLIENT_REVISION, true)?
+        let from_offsets = decode_column(offsets.view_of(), "String", written.len(), true)?
+        assert values_equal_list(from_offsets, expect)
+    }
+}
+
+test "binary string round trips through nested types" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let plain: Vec<Value> = [.Bytes { value: [255, 0, 254] }, .Str { value: "ok" }, .Str { value: "" }]
+        assert block_round_trips("String", plain)?
+
+        let nullable: Vec<Value> = [.Bytes { value: [255] }, .Null, .Str { value: "ok" }]
+        assert block_round_trips("Nullable(String)", nullable)?
+
+        let arrays: Vec<Value> = [
+            .Array { values: [.Bytes { value: [128] }, .Null, .Str { value: "ok" }] }
+            .Array { values: [] }
+        ]
+        assert block_round_trips("Array(Nullable(String))", arrays)?
+
+        let maps: Vec<Value> = [
+            .Map { keys: [.Bytes { value: [254] }], values: [.Array { values: [.Bytes { value: [255, 10] }] }] }
+        ]
+        assert block_round_trips("Map(String, Array(String))", maps)?
+
+        let tuples: Vec<Value> = [
+            .Tuple { values: [.Bytes { value: [255] }, .Bytes { value: [253] }] }
+            .Tuple { values: [.Str { value: "a" }, .Bytes { value: [253] }] }
+        ]
+        assert block_round_trips("Tuple(String, LowCardinality(String))", tuples)?
+    }
+}
+
+test "binary string round trips through lowcardinality" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let values: Vec<Value> = [.Bytes { value: [255] }, .Str { value: "a" }, .Bytes { value: [255] }, .Bytes { value: [254] }]
+        assert block_round_trips("LowCardinality(String)", values)?
+
+        // Repeated bytes share one dictionary entry: default, 0xff, "a", 0xfe.
+        let out = std.bytes.Bytes.new()
+        write_low_cardinality(mut out, "LowCardinality(String)", values, CLIENT_REVISION)?
+        assert out.view_of()[8] == 4
+
+        let nullable: Vec<Value> = [.Null, .Bytes { value: [255] }, .Str { value: "" }, .Bytes { value: [255] }]
+        assert block_round_trips("LowCardinality(Nullable(String))", nullable)?
+    }
+}
+
+test "json stays strict about utf8" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let good: Vec<Value> = [.Json { text: "{\"a\":\"é\"}" }, .Json { text: "{}" }]
+        assert block_round_trips("JSON", good)?
+
+        let bad: Vec<Value> = [.Bytes { value: [34, 255, 34] }]
+        let out = std.bytes.Bytes.new()
+        let written = try write_column_values_layout(mut out, "JSON", bad, CLIENT_REVISION, true)
+        assert written.is_err()
+
+        // JSON cells share the legacy length-prefixed layout.
+        let raw = std.bytes.Bytes.new()
+        write_column_values_layout(mut raw, "String", bad, CLIENT_REVISION, false)?
+        let decoded = try decode_column(raw.view_of(), "JSON", 1, true)
+        assert decoded.is_err()
+    }
+}

@@ -1,0 +1,217 @@
+namespace clickhouse_blood
+
+priv fn one_column(type_name: str, values: Vec<Value>, rows: u64) -> Block {
+    Block {
+        rows: rows
+        columns: [
+            Column { name: "c", type_name: type_name.clone(), values: values.clone() }
+        ]
+    }
+}
+
+priv fn accepts_rows(type_name: str, values: Vec<Value>, rows: u64) -> bool {
+    let block = one_column(type_name, values, rows)
+    let out = std.bytes.Bytes.new()
+    let result = try write_block(mut out, block, 54469)
+    result.is_ok()
+}
+
+priv fn accepts(type_name: str, values: Vec<Value>) -> bool {
+    accepts_rows(type_name, values, values.len())
+}
+
+/// True when the column body, after the block and column headers, is exactly `expect`.
+priv fn encodes_to(type_name: str, values: Vec<Value>, expect: Vec<u8>) -> bool fails { Error } {
+    let block = one_column(type_name, values, values.len())
+    let out = std.bytes.Bytes.new()
+    write_block(mut out, block, 0)?
+    // Column count, row count, then "c" and the type name with one length byte each.
+    let start = 5 + type_name.len()
+    if out.len() != start + expect.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= expect.len() {
+            break true
+        }
+        if out.view_of()[start + i] != expect[i] {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+test "unsigned ranges are enforced" {
+    assert encodes_to("UInt8", [.UInt { value: 255 }], [255])?
+    assert !accepts("UInt8", [.UInt { value: 256 }])
+    assert encodes_to("UInt16", [.UInt { value: 65535 }], [255, 255])?
+    assert !accepts("UInt16", [.UInt { value: 65536 }])
+    assert !accepts("Date", [.UInt { value: 65536 }])
+    assert encodes_to("UInt32", [.UInt { value: 4294967295 }], [255, 255, 255, 255])?
+    assert !accepts("UInt32", [.UInt { value: 4294967296 }])
+    assert !accepts("DateTime", [.UInt { value: 4294967296 }])
+    assert !accepts("IPv4", [.UInt { value: 4294967296 }])
+    assert encodes_to("UInt64", [.UInt { value: std.u64.MAX }], [255, 255, 255, 255, 255, 255, 255, 255])?
+}
+
+test "signed ranges are enforced" {
+    assert encodes_to("Int8", [.Int { value: -128 }, .Int { value: -1 }, .Int { value: 127 }], [128, 255, 127])?
+    assert !accepts("Int8", [.Int { value: -129 }])
+    assert !accepts("Int8", [.Int { value: 128 }])
+    assert encodes_to("Int16", [.Int { value: -32768 }, .Int { value: 32767 }], [0, 128, 255, 127])?
+    assert !accepts("Int16", [.Int { value: -32769 }])
+    assert !accepts("Int16", [.Int { value: 32768 }])
+    assert encodes_to("Int32", [.Int { value: -2147483648 }, .Int { value: 2147483647 }], [0, 0, 0, 128, 255, 255, 255, 127])?
+    assert !accepts("Int32", [.Int { value: -2147483649 }])
+    assert !accepts("Int32", [.Int { value: 2147483648 }])
+    assert !accepts("Date32", [.Int { value: 2147483648 }])
+    assert encodes_to("Int64", [.Int { value: -2 }], [254, 255, 255, 255, 255, 255, 255, 255])?
+    assert encodes_to("DateTime64(3, 'UTC')", [.Int { value: -1 }], [255, 255, 255, 255, 255, 255, 255, 255])?
+}
+
+test "enum values must fit the enum width" {
+    assert encodes_to("Enum8('a' = -1, 'b' = 2)", [.Int { value: -1 }], [255])?
+    assert !accepts("Enum8('a' = 1)", [.Int { value: 128 }])
+    assert encodes_to("Enum16('a' = 300)", [.Int { value: 300 }], [44, 1])?
+    assert !accepts("Enum16('a' = 1)", [.Int { value: 32768 }])
+    assert !accepts("Enum8('a' = 1)", [.Str { value: "a" }])
+}
+
+test "bool accepts bool or zero and one" {
+    assert encodes_to("Bool", [.Bool { value: true }, .Bool { value: false }], [1, 0])?
+    assert encodes_to("Bool", [.UInt { value: 1 }, .UInt { value: 0 }], [1, 0])?
+    assert !accepts("Bool", [.UInt { value: 2 }])
+    assert !accepts("Bool", [.Int { value: 1 }])
+    assert !accepts("UInt8", [.Bool { value: true }])
+}
+
+test "null needs a nullable type" {
+    assert !accepts("UInt8", [.Null])
+    assert !accepts("Int8", [.Null])
+    assert !accepts("Bool", [.Null])
+    assert !accepts("UInt64", [.Null])
+    assert !accepts("LowCardinality(UInt8)", [.Null])
+    assert !accepts("Array(UInt8)", [.Null])
+    assert encodes_to("Nullable(UInt8)", [.Null, .UInt { value: 7 }], [1, 0, 0, 7])?
+    assert !accepts("Nullable(UInt8)", [.Null, .UInt { value: 256 }])
+    assert accepts("LowCardinality(Nullable(UInt8))", [.Null, .UInt { value: 7 }])
+}
+
+test "float32 rejects finite overflow" {
+    let max = std.f64.from_bits(0x47efffffe0000000)
+    let below_limit = std.f64.from_bits(0x47efffffefffffff)
+    let limit = std.f64.from_bits(0x47effffff0000000)
+    let negative_limit = std.f64.from_bits(0xc7effffff0000000)
+    let infinity = std.f64.from_bits(0x7ff0000000000000)
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    assert encodes_to("Float32", [.Float { value: 1.5 }], [0, 0, 192, 63])?
+    assert encodes_to("Float32", [.Float { value: max }], [255, 255, 127, 127])?
+    assert encodes_to("Float32", [.Float { value: below_limit }], [255, 255, 127, 127])?
+    assert !accepts("Float32", [.Float { value: limit }])
+    assert !accepts("Float32", [.Float { value: negative_limit }])
+    assert encodes_to("Float32", [.Float { value: infinity }], [0, 0, 128, 127])?
+    assert accepts("Float32", [.Float { value: nan }])
+    assert accepts("Float64", [.Float { value: limit }])
+}
+
+test "value variants must match the column type" {
+    assert !accepts("UInt64", [.Int { value: 1 }])
+    assert !accepts("String", [.Decimal { unscaled: "123", scale: 2 }])
+    assert !accepts("String", [.Json { text: "{}" }])
+    assert !accepts("JSON", [.Decimal { unscaled: "123", scale: 2 }])
+    assert !accepts("LowCardinality(String)", [.Json { text: "" }])
+    assert !accepts("Int64", [.UInt { value: 1 }])
+    assert !accepts("Float64", [.UInt { value: 1 }])
+    assert !accepts("UInt64", [.Float { value: 1.0 }])
+    assert !accepts("UInt64", [.Str { value: "1" }])
+    assert !accepts("UInt64", [.Json { text: "1" }])
+    assert !accepts("UInt8", [.Bytes { value: [1] }])
+    assert !accepts("UInt8", [.Array { values: [] }])
+    assert !accepts("Array(UInt8)", [.UInt { value: 1 }])
+    assert !accepts("Tuple(UInt8)", [.Array { values: [.UInt { value: 1 }] }])
+    assert !accepts("Map(UInt8, UInt8)", [.Tuple { values: [] }])
+}
+
+test "fixed size values need the exact width" {
+    let short: Vec<u8> = [1, 2, 3]
+    let sixteen: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    assert encodes_to("FixedString(3)", [.Bytes { value: short.clone() }], short)?
+    assert !accepts("FixedString(2)", [.Bytes { value: short.clone() }])
+    assert !accepts("FixedString(4)", [.Bytes { value: short.clone() }])
+    assert !accepts("FixedString(3)", [.Str { value: "abc" }])
+    assert encodes_to("IPv6", [.Bytes { value: sixteen.clone() }], sixteen)?
+    assert !accepts("IPv6", [.Bytes { value: short.clone() }])
+    assert encodes_to("UUID", [.Bytes { value: sixteen.clone() }], [7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8])?
+    assert !accepts("UUID", [.Bytes { value: short.clone() }])
+}
+
+test "unsupported types are rejected without values" {
+    let out = std.bytes.Bytes.new()
+    let result = try write_block(mut out, one_column("Int128", [.Int { value: 1 }], 1), 54469)
+    match result {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message() == "unsupported column type Int128"
+    }
+    assert !accepts("Int128", [])
+    assert !accepts("Array(Int128)", [.Array { values: [] }])
+    assert !accepts("Array(LowCardinality(Int128))", [.Array { values: [] }])
+    assert !accepts("Map(String, Int128)", [.Map { keys: [], values: [] }])
+    assert !accepts("Nullable(Int128)", [.Null])
+    assert !accepts("Array(FixedString(x))", [.Array { values: [] }])
+    assert !accepts("FixedString(0)", [])
+    assert !accepts("Nullable(FixedString(16777216))", [.Null])
+    assert !accepts("Array(Decimal(3, 4))", [.Array { values: [] }])
+    assert !accepts("Decimal(3, 2,)", [])
+    assert accepts("Array(Nothing)", [.Array { values: [] }])
+    assert accepts("UInt8", [])
+}
+
+test "column length must match block rows" {
+    assert accepts_rows("UInt8", [.UInt { value: 1 }], 1)
+    assert !accepts_rows("UInt8", [.UInt { value: 1 }], 2)
+    assert !accepts_rows("UInt8", [.UInt { value: 1 }], 0)
+    assert !accepts_rows("UInt8", [], 1)
+    let out = std.bytes.Bytes.new()
+    let no_columns = Block { rows: 1, columns: [] }
+    let result = try write_block(mut out, no_columns, 54469)
+    assert result.is_err()
+}
+
+test "tuple arity is exact" {
+    assert encodes_to(
+        "Tuple(UInt8, Int8)",
+        [
+            .Tuple { values: [.UInt { value: 1 }, .Int { value: -1 }] },
+            .Tuple { values: [.UInt { value: 2 }, .Int { value: -2 }] }
+        ],
+        [1, 2, 255, 254]
+    )?
+    assert !accepts("Tuple(UInt8, Int8)", [.Tuple { values: [.UInt { value: 1 }] }])
+    assert !accepts("Tuple(UInt8)", [.Tuple { values: [.UInt { value: 1 }, .UInt { value: 2 }] }])
+}
+
+test "empty tuple writes one byte per row" {
+    assert encodes_to("Tuple()", [.Tuple { values: [] }, .Tuple { values: [] }], [48, 48])?
+    assert !accepts("Tuple()", [.Tuple { values: [.UInt { value: 1 }] }])
+    assert !accepts("Tuple()", [.UInt { value: 1 }])
+}
+
+test "named tuple elements keep their type parameters" {
+    assert encodes_to(
+        "Tuple(tag FixedString(2), n Nullable(UInt8))",
+        [.Tuple { values: [.Bytes { value: [1, 2] }, .Null] }],
+        [1, 2, 1, 0]
+    )?
+}
+
+test "nested values are validated" {
+    assert !accepts("Array(UInt8)", [.Array { values: [.UInt { value: 1 }, .UInt { value: 256 }] }])
+    assert !accepts("Array(Array(Int8))", [.Array { values: [.Array { values: [.Int { value: 128 }] }] }])
+    assert !accepts("Tuple(UInt8, Bool)", [.Tuple { values: [.UInt { value: 1 }, .UInt { value: 2 }] }])
+    assert !accepts("Map(UInt8, UInt8)", [.Map { keys: [.UInt { value: 256 }], values: [.UInt { value: 1 }] }])
+    assert !accepts("Map(UInt8, UInt8)", [.Map { keys: [.UInt { value: 1 }], values: [.UInt { value: 256 }] }])
+    assert !accepts("Map(UInt8, UInt8)", [.Map { keys: [.UInt { value: 1 }], values: [] }])
+    assert !accepts("LowCardinality(UInt8)", [.UInt { value: 256 }])
+    // An Int zero must not match the dictionary's default UInt zero.
+    assert !accepts("LowCardinality(UInt8)", [.Int { value: 0 }])
+}

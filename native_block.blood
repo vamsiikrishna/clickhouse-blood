@@ -1,0 +1,1362 @@
+namespace clickhouse_blood
+
+priv fn read_block_info(mut c: Client, revision: u64) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if revision == 0 {
+        return
+    }
+    loop {
+        let id = read_varuint(mut c)?
+        if id == 0 {
+            break
+        }
+        if id == 1 {
+            let _ = read_u8(mut c)?
+        } else if id == 2 {
+            let _ = read_i32_le(mut c)?
+        } else if id == 3 {
+            if revision < 54480 {
+                fail .Decode { message: "unexpected BlockInfo field 3" }
+            }
+            let n = read_varuint(mut c)?
+            if n > 256 {
+                fail .Decode { message: "too many out_of_order_buckets" }
+            }
+            loop (i: u64 = 0) {
+                if i >= n {
+                    break
+                }
+                let _ = read_i32_le(mut c)?
+                continue(i + 1)
+            }
+        } else {
+            fail .Decode { message: "unknown BlockInfo field $id" }
+        }
+    }
+}
+
+priv fn type_base(type_name: str) -> str {
+    if type_name.contains("(") {
+        let i = type_name.find("(") ?? 0
+        type_name[0..i].clone()
+    } else {
+        type_name.clone()
+    }
+}
+
+priv fn type_inner(type_name: str) -> str fails { Error } {
+    let start = type_name.find("(") catch {
+        std.NotFound { .. } => fail .Decode { message: "type $type_name has no parameters" }
+    }
+    if !type_name.ends_with(")") {
+        fail .Decode { message: "type $type_name is missing ')'" }
+    }
+    type_name[start + 1..type_name.len() - 1].clone()
+}
+
+priv fn split_types(inner: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    loop (i: u64 = 0, start: u64 = start, depth: u64 = depth) {
+        if i >= inner.len() {
+            if start < inner.len() || inner.len() == 0 {
+                let piece = inner[start..inner.len()].trim()
+                if piece.len() > 0 {
+                    parts.push(piece.clone())
+                }
+            }
+            break parts
+        }
+        let ch = inner.byte(i)
+        if ch == 40 {
+            depth += 1
+        } else if ch == 41 {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if ch == 44 && depth == 0 {
+            parts.push(inner[start..i].trim().clone())
+            continue(i + 1, i + 1, depth)
+        }
+        continue(i + 1, start, depth)
+    }
+}
+
+priv fn strip_tuple_name(part: str) -> str {
+    let trimmed = part.trim()
+    // Only look before the parameters, so "ts DateTime64(3, 'UTC')" keeps its arguments.
+    let head = type_base(trimmed)
+    let bits = head.split(" ")
+    if bits.len() < 2 {
+        return trimmed.clone()
+    }
+    let base = bits.get_cloned(bits.len() - 1) ?? head.clone()
+    trimmed[head.len() - base.len()..trimmed.len()].clone()
+}
+
+priv fn parse_fixed_n(type_name: str) -> u64 fails { Error } {
+    let inner = type_inner(type_name)?
+    let n = std.num.parse_u64(inner) catch {
+        std.Malformed { .. } => fail .Decode { message: "bad FixedString size" }
+        std.Overflow { .. } => fail .Decode { message: "FixedString size overflow" }
+    }
+    if n == 0 || n > 16_777_215 {
+        fail .Decode { message: "invalid FixedString size $n" }
+    }
+    n
+}
+
+priv fn parse_decimal_ps(type_name: str) -> (u64, u64) fails { Error } {
+    if type_base(type_name) != "Decimal" {
+        fail .Decode { message: "$type_name is not a Decimal type" }
+    }
+    let inner = type_inner(type_name)?
+    let parts = inner.split(",")
+    if parts.len() != 2 || inner.trim().ends_with(",") {
+        fail .Decode { message: "bad Decimal type $type_name" }
+    }
+    let p = std.num.parse_u64(parts[0].trim()) catch {
+        std.Malformed { .. } => fail .Decode { message: "bad Decimal precision" }
+        std.Overflow { .. } => fail .Decode { message: "Decimal precision overflow" }
+    }
+    let s = std.num.parse_u64(parts[1].trim()) catch {
+        std.Malformed { .. } => fail .Decode { message: "bad Decimal scale" }
+        std.Overflow { .. } => fail .Decode { message: "Decimal scale overflow" }
+    }
+    if p == 0 || p > 153 {
+        fail .Decode { message: "unsupported Decimal precision $p" }
+    }
+    if s > p {
+        fail .Decode { message: "Decimal scale $s exceeds precision $p" }
+    }
+    (p, s)
+}
+
+priv fn decimal_width(p: u64) -> u64 fails { Error } {
+    if p <= 9 {
+        4
+    } else if p <= 18 {
+        8
+    } else if p <= 38 {
+        16
+    } else if p <= 76 {
+        32
+    } else if p <= 153 {
+        64
+    } else {
+        fail .Decode { message: "unsupported Decimal precision" }
+    }
+}
+
+priv fn uuid_wire_to_canonical(raw: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    loop (i: u64 = 0) {
+        if i == 8 {
+            break
+        }
+        out.push(raw[7 - i])
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i == 8 {
+            break
+        }
+        out.push(raw[15 - i])
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn bytes_are_zero(bytes: Vec<u8>) -> bool {
+    for b in bytes {
+        if b != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn invert_bytes(mut bytes: Vec<u8>) {
+    loop (i: u64 = 0) {
+        if i >= bytes.len() {
+            break
+        }
+        bytes[i] = bytes[i] ^ 0xff
+        continue(i + 1)
+    }
+}
+
+priv fn add_one_le(mut bytes: Vec<u8>) {
+    loop (i: u64 = 0) {
+        if i >= bytes.len() {
+            break
+        }
+        if bytes[i] != 255 {
+            bytes[i] = bytes[i] + 1
+            return
+        }
+        bytes[i] = 0
+        continue(i + 1)
+    }
+}
+
+priv fn twos_complement(move bytes: Vec<u8>) -> Vec<u8> {
+    invert_bytes(mut bytes)
+    add_one_le(mut bytes)
+    bytes
+}
+
+priv fn divmod10_le(move mag: Vec<u8>) -> (Vec<u8>, u8) {
+    let rem: u64 = 0
+    loop (i: u64 = mag.len()) {
+        if i == 0 {
+            break
+        }
+        let idx = i - 1
+        let cur = (rem * 256) + mag[idx].to_u64()
+        mag[idx] = (cur / 10).to_u8()
+        rem = cur % 10
+        continue(idx)
+    }
+    (mag, rem.to_u8())
+}
+
+priv fn signed_le_to_decimal(raw: Vec<u8>) -> str {
+    if raw.len() == 0 {
+        return "0"
+    }
+    let neg = (raw[raw.len() - 1] & 0x80) != 0
+    let mag = if neg { twos_complement(move raw.clone()) } else { raw.clone() }
+    if bytes_are_zero(mag) {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    loop (cur: Vec<u8> = mag) {
+        if bytes_are_zero(cur) {
+            break
+        }
+        let (next, rem) = divmod10_le(cur)
+        digits.push(48 + rem)
+        continue(next)
+    }
+    let out = std.bytes.Bytes.new()
+    if neg {
+        out.push_byte(45)
+    }
+    loop (i: u64 = digits.len()) {
+        if i == 0 {
+            break
+        }
+        out.push_byte(digits[i - 1])
+        continue(i - 1)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn mul10_add_le(mut mag: Vec<u8>, digit: u8) -> bool {
+    let carry: u64 = digit.to_u64()
+    loop (i: u64 = 0, carry: u64 = carry) {
+        if i >= mag.len() {
+            break carry != 0
+        }
+        let cur = (mag[i].to_u64() * 10) + carry
+        mag[i] = (cur & 0xff).to_u8()
+        continue(i + 1, cur >> 8)
+    }
+}
+
+priv fn decimal_to_le(text: str, width: u64) -> Vec<u8> fails { Error } {
+    if text.len() == 0 {
+        fail .Decode { message: "empty decimal" }
+    }
+    let neg = text.byte(0) == 45
+    let start = if neg { 1 } else { 0 }
+    if start >= text.len() {
+        fail .Decode { message: "bad decimal" }
+    }
+    let mag: Vec<u8> = []
+    loop (i: u64 = 0) {
+        if i >= width {
+            break
+        }
+        mag.push(0)
+        continue(i + 1)
+    }
+    loop (i: u64 = start) {
+        if i >= text.len() {
+            break
+        }
+        let ch = text.byte(i)
+        if ch < 48 || ch > 57 {
+            fail .Decode { message: "bad decimal" }
+        }
+        if mul10_add_le(mut mag, ch - 48) {
+            fail .Decode { message: "decimal overflow" }
+        }
+        continue(i + 1)
+    }
+    if neg && !bytes_are_zero(mag) {
+        mag = twos_complement(move mag)
+        if (mag[width - 1] & 0x80) == 0 {
+            fail .Decode { message: "decimal overflow" }
+        }
+    } else if (mag[width - 1] & 0x80) != 0 {
+        fail .Decode { message: "decimal overflow" }
+    }
+    mag
+}
+
+/// Digits left after the sign and leading zeros; zero has none.
+priv fn significant_digits(unscaled: str) -> u64 {
+    let start: u64 = if unscaled.starts_with("-") { 1 } else { 0 }
+    loop (i: u64 = start) {
+        if i >= unscaled.len() {
+            break 0
+        }
+        if unscaled.byte(i) != 48 {
+            break unscaled.len() - i
+        }
+        continue(i + 1)
+    }
+}
+
+/// Encode an unscaled integer for `type_name`, rejecting values the type cannot hold exactly.
+priv fn checked_decimal_bytes(type_name: str, unscaled: str, scale: u64) -> Vec<u8> fails { Error } {
+    let (precision, type_scale) = parse_decimal_ps(type_name)?
+    if scale != type_scale {
+        fail .Decode { message: "decimal scale $scale does not match $type_name" }
+    }
+    if significant_digits(unscaled) > precision {
+        fail .Decode { message: "decimal value exceeds precision of $type_name" }
+    }
+    decimal_to_le(unscaled, decimal_width(precision)?)?
+}
+
+priv fn default_value(type_name: str) -> Value fails { Error } {
+    let base = type_base(type_name)
+    if base == "Nullable" {
+        return .Null
+    }
+    if base == "LowCardinality" {
+        let inner = type_inner(type_name)?
+        if type_base(inner) == "Nullable" {
+            return .Null
+        }
+        return default_value(inner)?
+    }
+    if base == "Array" {
+        return .Array { values: [] }
+    }
+    if base == "Map" {
+        return .Map { keys: [], values: [] }
+    }
+    if base == "Tuple" {
+        let inner = type_inner(type_name)?
+        let parts = split_types(inner)
+        let items: Vec<Value> = []
+        for part in parts {
+            items.push(default_value(strip_tuple_name(part))?)
+        }
+        return .Tuple { values: items }
+    }
+    if base == "String" {
+        return .Str { value: "" }
+    }
+    if base == "JSON" || base == "Object" {
+        return .Json { text: "{}" }
+    }
+    if base == "FixedString" {
+        let n = parse_fixed_n(type_name)?
+        let zeros: Vec<u8> = []
+        loop (i: u64 = 0) {
+            if i >= n {
+                break
+            }
+            zeros.push(0)
+            continue(i + 1)
+        }
+        return .Bytes { value: zeros }
+    }
+    if base == "UUID" || base == "IPv6" {
+        return .Bytes { value: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    }
+    if base == "Decimal" {
+        let ps = parse_decimal_ps(type_name)?
+        return .Decimal { unscaled: "0", scale: ps.1 }
+    }
+    if base == "Float32" || base == "Float64" {
+        return .Float { value: 0.0 }
+    }
+    if base == "Bool" {
+        return .Bool { value: false }
+    }
+    if base == "Int8" || base == "Int16" || base == "Int32" || base == "Int64" || base == "Enum8" || base == "Enum16" || base == "Date32" || base == "DateTime64" {
+        return .Int { value: 0 }
+    }
+    if base == "Nothing" {
+        return .Null
+    }
+    .UInt { value: 0 }
+}
+
+priv fn read_state_prefixes(mut c: Client, type_name: str, rows: u64) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if rows == 0 {
+        return
+    }
+    let base = type_base(type_name)
+    if base == "LowCardinality" || base == "JSON" || base == "Object" {
+        let prefix = read_i64_le(mut c)?
+        if base == "LowCardinality" && prefix != 1 {
+            fail .Decode { message: "unsupported LowCardinality state" }
+        }
+        if (base == "JSON" || base == "Object") && prefix != 1 {
+            fail .Unsupported { message: "JSON encoding $prefix needs output_format_native_write_json_as_string=1" }
+        }
+        return
+    }
+    if base == "Nullable" || base == "Array" {
+        read_state_prefixes(mut c, type_inner(type_name)?, rows)?
+        return
+    }
+    if base == "Tuple" {
+        let parts = split_types(type_inner(type_name)?)
+        for part in parts {
+            read_state_prefixes(mut c, strip_tuple_name(part), rows)?
+        }
+        return
+    }
+    if base == "Map" {
+        let parts = split_types(type_inner(type_name)?)
+        if parts.len() != 2 {
+            fail .Decode { message: "bad Map type $type_name" }
+        }
+        read_state_prefixes(mut c, parts[0], rows)?
+        read_state_prefixes(mut c, parts[1], rows)?
+    }
+}
+
+priv fn write_state_prefixes(mut out: std.bytes.Bytes, type_name: str, rows: u64) fails { Error } {
+    if rows == 0 {
+        return
+    }
+    let base = type_base(type_name)
+    if base == "LowCardinality" || base == "JSON" || base == "Object" {
+        write_i64_le(mut out, 1)
+        return
+    }
+    if base == "Nullable" || base == "Array" {
+        write_state_prefixes(mut out, type_inner(type_name)?, rows)?
+        return
+    }
+    if base == "Tuple" {
+        let parts = split_types(type_inner(type_name)?)
+        for part in parts {
+            write_state_prefixes(mut out, strip_tuple_name(part), rows)?
+        }
+        return
+    }
+    if base == "Map" {
+        let parts = split_types(type_inner(type_name)?)
+        if parts.len() != 2 {
+            fail .Decode { message: "bad Map type $type_name" }
+        }
+        write_state_prefixes(mut out, parts[0], rows)?
+        write_state_prefixes(mut out, parts[1], rows)?
+    }
+}
+
+// Decode directly from the borrowed input. Invalid UTF-8 stays byte-exact.
+priv fn read_string_value(mut c: Client, n: u64) -> Value needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if n > MAX_STRING {
+        fail .Decode { message: "string exceeds limit" }
+    }
+    ensure(mut c, n)?
+    let bytes = buffered(c, n)
+    let text = try std.text.from_utf8_slice(bytes)
+    let v: Value = match text {
+        .Ok(s) => .Str { value: s }
+        .Err(_) => .Bytes { value: bytes.to_vec() }
+    }
+    consume(mut c, n)
+    v
+}
+
+priv fn read_string_column(mut c: Client, rows: u64, string_offsets: bool) -> Vec<Value> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let values: Vec<Value> = []
+    if !string_offsets {
+        for _ in 0..rows {
+            let n = read_varuint(mut c)?
+            values.push(read_string_value(mut c, n)?)
+        }
+        return values
+    }
+    let offsets: Vec<u64> = []
+    for _ in 0..rows {
+        offsets.push(read_u64_le(mut c)?)
+    }
+    let start: u64 = 0
+    for end in offsets {
+        if end < start {
+            fail .Decode { message: "string offsets are not monotonic" }
+        }
+        values.push(read_string_value(mut c, end - start)?)
+        start = end
+    }
+    values
+}
+
+priv fn read_low_cardinality(mut c: Client, type_name: str, rows: u64, revision: u64) -> Vec<Value> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let inner = type_inner(type_name)?
+    if rows == 0 {
+        return []
+    }
+    let meta = read_u64_le(mut c)?
+    if (meta & 0x100) != 0 {
+        fail .Decode { message: "global LowCardinality dictionary is not supported" }
+    }
+    let key_code = meta & 0xff
+    let dict_size = read_u64_le(mut c)?
+    if dict_size > MAX_BLOCK_ROWS {
+        fail .Decode { message: "LowCardinality dictionary too large" }
+    }
+    let nullable = type_base(inner) == "Nullable"
+    let dict_type = if nullable {
+        type_inner(inner)?
+    } else {
+        inner.clone()
+    }
+    let dict = read_column_values_layout(mut c, dict_type, dict_size, revision, false)?
+    let keys_count = read_u64_le(mut c)?
+    if keys_count != rows {
+        fail .Decode { message: "LowCardinality key count mismatch" }
+    }
+    let values: Vec<Value> = []
+    loop (i: u64 = 0) {
+        if i >= keys_count {
+            break
+        }
+        let key = if key_code == 0 {
+            read_u8(mut c)?.to_u64()
+        } else if key_code == 1 {
+            read_u16_le(mut c)?.to_u64()
+        } else if key_code == 2 {
+            read_u32_le(mut c)?.to_u64()
+        } else if key_code == 3 {
+            read_u64_le(mut c)?
+        } else {
+            fail .Decode { message: "bad LowCardinality key type" }
+        }
+        if key >= dict.len() {
+            fail .Decode { message: "LowCardinality key out of range" }
+        }
+        if nullable && key == 0 {
+            values.push(.Null)
+        } else {
+            values.push(dict[key].clone())
+        }
+        continue(i + 1)
+    }
+    values
+}
+
+priv fn read_column_values(mut c: Client, type_name: str, rows: u64, revision: u64) -> Vec<Value> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    read_column_values_layout(mut c, type_name, rows, revision, revision >= 54492)?
+}
+
+// Validate offsets as they arrive, before reading or indexing the nested data.
+priv fn read_offsets(mut c: Client, rows: u64, kind: str) -> Vec<u64> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let offsets: Vec<u64> = []
+    let last: u64 = 0
+    for _ in 0..rows {
+        let end = read_u64_le(mut c)?
+        if end < last {
+            fail .Decode { message: "$kind offsets are not monotonic" }
+        }
+        if end > MAX_BLOCK_ROWS {
+            fail .Decode { message: "$kind too large" }
+        }
+        offsets.push(end)
+        last = end
+    }
+    offsets
+}
+
+priv fn take_items(mut flat: Vec<Value>, start: u64, end: u64) -> Vec<Value> fails { Error } {
+    if end > flat.len() {
+        fail .Decode { message: "missing nested value" }
+    }
+    let items = Vec.with_capacity<Value>(end - start)
+    for i in start..end {
+        items.push(std.mem.replace(mut flat[i], Value.Null))
+    }
+    items
+}
+
+priv fn read_column_values_layout(mut c: Client, type_name: str, rows: u64, revision: u64, string_offsets: bool) -> Vec<Value> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let values: Vec<Value> = []
+    let base = type_base(type_name)
+    if base == "LowCardinality" {
+        return read_low_cardinality(mut c, type_name, rows, revision)?
+    }
+    if rows == 0 {
+        return values
+    }
+    if base == "Nullable" {
+        let inner = type_inner(type_name)?
+        let flags = read_exact(mut c, rows)?
+        let nested = read_column_values_layout(mut c, inner, rows, revision, string_offsets)?
+        if nested.len() != rows {
+            fail .Decode { message: "nullable row missing" }
+        }
+        let row: u64 = 0
+        for v in move nested {
+            if flags[row] != 0 {
+                values.push(.Null)
+            } else {
+                values.push(v)
+            }
+            row += 1
+        }
+        return values
+    }
+    if base == "Array" {
+        let inner = type_inner(type_name)?
+        let offsets = read_offsets(mut c, rows, "array")?
+        let total = offsets[rows - 1]
+        let flat: Vec<Value> = if total == 0 { [] } else { read_column_values_layout(mut c, inner, total, revision, string_offsets)? }
+        let start: u64 = 0
+        for end in offsets {
+            values.push(.Array { values: take_items(mut flat, start, end)? })
+            start = end
+        }
+        return values
+    }
+    if base == "Tuple" {
+        let inner = type_inner(type_name)?
+        let parts = split_types(inner)
+        if parts.len() == 0 {
+            let _ = read_exact(mut c, rows)?
+            loop (i: u64 = 0) {
+                if i >= rows {
+                    break
+                }
+                values.push(.Tuple { values: [] })
+                continue(i + 1)
+            }
+            return values
+        }
+        // Move each column directly into its rows before reading the next one.
+        // This keeps only one extra column live and never clones nested cells.
+        let tuples: Vec<Vec<Value>> = []
+        for part in parts {
+            let t = strip_tuple_name(part)
+            let column = read_column_values_layout(mut c, t, rows, revision, string_offsets)?
+            if column.len() != rows {
+                fail .Decode { message: "tuple value missing" }
+            }
+            let row: u64 = 0
+            for v in move column {
+                if row == tuples.len() {
+                    tuples.push([v])
+                } else {
+                    tuples[row].push(v)
+                }
+                row += 1
+            }
+        }
+        for items in move tuples {
+            values.push(.Tuple { values: items })
+        }
+        return values
+    }
+    if base == "Map" {
+        let inner = type_inner(type_name)?
+        let parts = split_types(inner)
+        if parts.len() != 2 {
+            fail .Decode { message: "bad Map type $type_name" }
+        }
+        let offsets = read_offsets(mut c, rows, "map")?
+        let total = offsets[rows - 1]
+        let keys_flat: Vec<Value> = if total == 0 { [] } else { read_column_values_layout(mut c, parts[0], total, revision, string_offsets)? }
+        let vals_flat: Vec<Value> = if total == 0 { [] } else { read_column_values_layout(mut c, parts[1], total, revision, string_offsets)? }
+        let start: u64 = 0
+        for end in offsets {
+            let keys = take_items(mut keys_flat, start, end)?
+            let vals = take_items(mut vals_flat, start, end)?
+            values.push(.Map { keys: keys, values: vals })
+            start = end
+        }
+        return values
+    }
+    if base == "JSON" || base == "Object" {
+        // JSON is text, so invalid UTF-8 is a decode error rather than Bytes.
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            values.push(.Json { text: read_string(mut c)? })
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "UInt8" || base == "Bool" {
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            let v = read_u8(mut c)?
+            if base == "Bool" {
+                values.push(.Bool { value: v != 0 })
+            } else {
+                values.push(.UInt { value: v.to_u64() })
+            }
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "UInt16" || base == "Date" {
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            values.push(.UInt { value: read_u16_le(mut c)?.to_u64() })
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "UInt32" || base == "DateTime" || base == "IPv4" || base == "Date32" {
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            if base == "Date32" {
+                values.push(.Int { value: read_i32_le(mut c)?.to_i64() })
+            } else {
+                values.push(.UInt { value: read_u32_le(mut c)?.to_u64() })
+            }
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "UInt64" {
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            values.push(.UInt { value: read_u64_le(mut c)? })
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "Int8" || base == "Enum8" {
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            let b = read_u8(mut c)?
+            values.push(.Int { value: b.to_i8().to_i64() })
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "Int16" || base == "Enum16" {
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            let u = read_u16_le(mut c)?
+            values.push(.Int { value: u.to_i16().to_i64() })
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "Int32" {
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            values.push(.Int { value: read_i32_le(mut c)?.to_i64() })
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "Int64" {
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            values.push(.Int { value: read_i64_le(mut c)? })
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "Float32" {
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            let bits = read_u32_le(mut c)?
+            values.push(.Float { value: std.f32.from_bits(bits).to_f64() })
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "Float64" {
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            let bits = read_u64_le(mut c)?
+            values.push(.Float { value: std.f64.from_bits(bits) })
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "String" {
+        return read_string_column(mut c, rows, string_offsets)?
+    }
+    if base == "FixedString" || base == "IPv6" || base == "UUID" {
+        let n = if base == "FixedString" { parse_fixed_n(type_name)? } else { 16 }
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            let raw = read_exact(mut c, n)?
+            if base == "UUID" {
+                values.push(.Bytes { value: uuid_wire_to_canonical(raw) })
+            } else {
+                values.push(.Bytes { value: raw })
+            }
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "DateTime64" {
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            values.push(.Int { value: read_i64_le(mut c)? })
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "Decimal" {
+        let ps = parse_decimal_ps(type_name)?
+        let width = decimal_width(ps.0)?
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            let raw = read_exact(mut c, width)?
+            values.push(.Decimal { unscaled: signed_le_to_decimal(raw), scale: ps.1 })
+            continue(i + 1)
+        }
+        return values
+    }
+    if base == "Nothing" {
+        let _ = read_exact(mut c, rows)?
+        loop (i: u64 = 0) {
+            if i >= rows {
+                break
+            }
+            values.push(.Null)
+            continue(i + 1)
+        }
+        return values
+    }
+    fail .Unsupported { message: "unsupported column type $type_name" }
+}
+
+pub fn read_block(mut c: Client, revision: u64) -> Block needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    read_block_info(mut c, revision)?
+    let cols = read_varuint(mut c)?
+    let rows = read_varuint(mut c)?
+    if cols > MAX_BLOCK_COLS {
+        fail .Decode { message: "too many columns" }
+    }
+    if rows > MAX_BLOCK_ROWS {
+        fail .Decode { message: "too many rows" }
+    }
+    let columns: Vec<Column> = []
+    loop (i: u64 = 0) {
+        if i >= cols {
+            break
+        }
+        let name = read_string_limited(mut c, MAX_HELLO_STRING)?
+        let type_name = read_string_limited(mut c, MAX_HELLO_STRING)?
+        if revision >= 54454 {
+            let custom = read_u8(mut c)?
+            if custom != 0 {
+                fail .Unsupported { message: "custom serialization is not supported yet for $name $type_name" }
+            }
+        }
+        let values = if rows == 0 {
+            []
+        } else {
+            read_state_prefixes(mut c, type_name, rows)?
+            read_column_values(mut c, type_name, rows, revision)?
+        }
+        columns.push(Column { name: name, type_name: type_name, values: values })
+        continue(i + 1)
+    }
+    Block { columns: columns, rows: rows }
+}
+
+priv fn write_block_info(mut out: std.bytes.Bytes, revision: u64) {
+    if revision > 0 {
+        write_varuint(mut out, 1)
+        write_u8(mut out, 0)
+        write_varuint(mut out, 2)
+        out.push_u32_le(std.i32.cast_unsigned(-1))
+        write_varuint(mut out, 0)
+    }
+}
+
+priv fn value_mismatch(type_name: str, kind: str) -> Error {
+    .Decode { message: "cannot encode $kind as $type_name" }
+}
+
+priv fn check_uint_range(type_name: str, value: u64, max: u64) fails { Error } {
+    if value > max {
+        fail .Decode { message: "$value is out of range for $type_name" }
+    }
+}
+
+priv fn check_int_range(type_name: str, value: i64, min: i64, max: i64) fails { Error } {
+    if value < min || value > max {
+        fail .Decode { message: "$value is out of range for $type_name" }
+    }
+}
+
+priv fn check_byte_width(type_name: str, value: Vec<u8>, width: u64) fails { Error } {
+    let n = value.len()
+    if n != width {
+        fail .Decode { message: "$type_name needs $width bytes, got $n" }
+    }
+}
+
+/// Checks the type even when the column has no values, as in an empty Array(T).
+priv fn check_scalar_type(type_name: str) fails { Error } {
+    let base = type_base(type_name)
+    if base == "FixedString" {
+        let _ = parse_fixed_n(type_name)?
+        return
+    }
+    if base == "Decimal" {
+        let _ = parse_decimal_ps(type_name)?
+        return
+    }
+    let supported: Vec<str> = [
+        "Bool", "UInt8", "UInt16", "UInt32", "UInt64",
+        "Int8", "Int16", "Int32", "Int64", "Enum8", "Enum16",
+        "Float32", "Float64", "Date", "Date32", "DateTime", "DateTime64",
+        "IPv4", "IPv6", "UUID", "Nothing"
+    ]
+    if !supported.contains(base) {
+        fail .Unsupported { message: "unsupported column type $type_name" }
+    }
+}
+
+priv fn write_value_scalar(mut out: std.bytes.Bytes, type_name: str, v: Value) fails { Error } {
+    let base = type_base(type_name)
+    match v {
+        Value.Null => {
+            if base != "Nothing" {
+                fail value_mismatch(type_name, "null")
+            }
+            // Nothing takes one ignored byte per row; ClickHouse writes ASCII '0'.
+            write_u8(mut out, 48)
+        }
+        Value.Bool { value } => {
+            if base != "Bool" {
+                fail value_mismatch(type_name, "bool")
+            }
+            write_u8(mut out, if value { 1 } else { 0 })
+        }
+        Value.UInt { value } => {
+            if base == "Bool" {
+                check_uint_range(type_name, value, 1)?
+                write_u8(mut out, value.to_u8())
+            } else if base == "UInt8" {
+                check_uint_range(type_name, value, 255)?
+                write_u8(mut out, value.to_u8())
+            } else if base == "UInt16" || base == "Date" {
+                check_uint_range(type_name, value, 65_535)?
+                out.push_u16_le(value.to_u16())
+            } else if base == "UInt32" || base == "DateTime" || base == "IPv4" {
+                check_uint_range(type_name, value, 4_294_967_295)?
+                out.push_u32_le(value.to_u32())
+            } else if base == "UInt64" {
+                out.push_u64_le(value)
+            } else {
+                fail value_mismatch(type_name, "uint")
+            }
+        }
+        Value.Int { value } => {
+            let bits = std.i64.cast_unsigned(value)
+            if base == "Int8" || base == "Enum8" {
+                check_int_range(type_name, value, -128, 127)?
+                write_u8(mut out, (bits & 0xff).to_u8())
+            } else if base == "Int16" || base == "Enum16" {
+                check_int_range(type_name, value, -32_768, 32_767)?
+                out.push_u16_le((bits & 0xffff).to_u16())
+            } else if base == "Int32" || base == "Date32" {
+                check_int_range(type_name, value, -2_147_483_648, 2_147_483_647)?
+                out.push_u32_le((bits & 0xffffffff).to_u32())
+            } else if base == "Int64" || base == "DateTime64" {
+                out.push_u64_le(bits)
+            } else {
+                fail value_mismatch(type_name, "int")
+            }
+        }
+        Value.Float { value } => {
+            if base == "Float32" {
+                let narrowed = value.to_f32()
+                if value.is_finite() && narrowed.is_infinite() {
+                    fail .Decode { message: "float is out of range for Float32" }
+                }
+                out.push_u32_le(std.f32.to_bits(narrowed))
+            } else if base == "Float64" {
+                out.push_u64_le(std.f64.to_bits(value))
+            } else {
+                fail value_mismatch(type_name, "float")
+            }
+        }
+        // String and JSON have their own column encoders.
+        Value.Str { .. } => fail value_mismatch(type_name, "string")
+        Value.Json { .. } => fail value_mismatch(type_name, "json")
+        Value.Bytes { value } => {
+            if base == "UUID" {
+                check_byte_width(type_name, value, 16)?
+                out.push_bytes(uuid_wire_to_canonical(value).view_of())
+            } else if base == "IPv6" {
+                check_byte_width(type_name, value, 16)?
+                out.push_bytes(value.view_of())
+            } else if base == "FixedString" {
+                check_byte_width(type_name, value, parse_fixed_n(type_name)?)?
+                out.push_bytes(value.view_of())
+            } else {
+                fail value_mismatch(type_name, "bytes")
+            }
+        }
+        Value.Decimal { unscaled, scale } => {
+            let raw = checked_decimal_bytes(type_name, unscaled, scale)?
+            out.push_bytes(raw.view_of())
+        }
+        Value.Array { .. } => fail value_mismatch(type_name, "array")
+        Value.Tuple { .. } => fail value_mismatch(type_name, "tuple")
+        Value.Map { .. } => fail value_mismatch(type_name, "map")
+    }
+}
+
+priv fn write_column_values(mut out: std.bytes.Bytes, type_name: str, values: Vec<Value>, revision: u64) fails { Error } {
+    write_column_values_layout(mut out, type_name, values, revision, revision >= 54492)?
+}
+
+priv fn write_column_values_layout(mut out: std.bytes.Bytes, type_name: str, values: Vec<Value>, revision: u64, string_offsets: bool) fails { Error } {
+    let base = type_base(type_name)
+    if base == "Nullable" {
+        let inner = type_inner(type_name)?
+        for v in values {
+            if v is .Null {
+                write_u8(mut out, 1)
+            } else {
+                write_u8(mut out, 0)
+            }
+        }
+        let nested: Vec<Value> = []
+        for v in values {
+            if v is .Null {
+                nested.push(default_value(inner)?)
+            } else {
+                nested.push(v.clone())
+            }
+        }
+        write_column_values_layout(mut out, inner, nested, revision, string_offsets)?
+        return
+    }
+    if base == "Array" {
+        let inner = type_inner(type_name)?
+        let flat: Vec<Value> = []
+        let offset: u64 = 0
+        for v in values {
+            match v {
+                Value.Array { values: items } => {
+                    offset += items.len()
+                    out.push_u64_le(offset)
+                    for item in items {
+                        flat.push(item.clone())
+                    }
+                }
+                _ => fail .Decode { message: "array expected" }
+            }
+        }
+        write_column_values_layout(mut out, inner, flat, revision, string_offsets)?
+        return
+    }
+    if base == "Tuple" {
+        let inner = type_inner(type_name)?
+        let parts = split_types(inner)
+        let arity = parts.len()
+        for v in values {
+            match v {
+                Value.Tuple { values: items } => {
+                    if items.len() != arity {
+                        fail .Decode { message: "tuple arity mismatch: $type_name needs $arity values, got ${items.len()}" }
+                    }
+                    if arity == 0 {
+                        // ClickHouse writes one ASCII '0' per empty tuple.
+                        write_u8(mut out, 48)
+                    }
+                }
+                _ => fail .Decode { message: "tuple expected" }
+            }
+        }
+        loop (j: u64 = 0) {
+            if j >= arity {
+                break
+            }
+            let col: Vec<Value> = []
+            for v in values {
+                if v is .Tuple { values: items } {
+                    col.push(items[j].clone())
+                }
+            }
+            write_column_values_layout(mut out, strip_tuple_name(parts[j]), col, revision, string_offsets)?
+            continue(j + 1)
+        }
+        return
+    }
+    if base == "LowCardinality" {
+        write_low_cardinality(mut out, type_name, values, revision)?
+        return
+    }
+    if base == "JSON" || base == "Object" {
+        for v in values {
+            match v {
+                Value.Json { text } => write_string(mut out, text)
+                Value.Str { value } => write_string(mut out, value)
+                Value.Bytes { .. } => write_string(mut out, v.as_str()?)
+                _ => fail .Decode { message: "expected JSON text" }
+            }
+        }
+        return
+    }
+    if base == "Map" {
+        let inner = type_inner(type_name)?
+        let parts = split_types(inner)
+        if parts.len() != 2 {
+            fail .Decode { message: "bad Map type $type_name" }
+        }
+        let keys_flat: Vec<Value> = []
+        let vals_flat: Vec<Value> = []
+        let offset: u64 = 0
+        for v in values {
+            match v {
+                Value.Map { keys, values: map_values } => {
+                    if keys.len() != map_values.len() {
+                        fail .Decode { message: "map key/value length mismatch" }
+                    }
+                    offset += keys.len()
+                    out.push_u64_le(offset)
+                    for key in keys {
+                        keys_flat.push(key.clone())
+                    }
+                    for item in map_values {
+                        vals_flat.push(item.clone())
+                    }
+                }
+                Value.Null => fail .Decode { message: "map expected" }
+                Value.Bool { .. } => fail .Decode { message: "map expected" }
+                Value.UInt { .. } => fail .Decode { message: "map expected" }
+                Value.Int { .. } => fail .Decode { message: "map expected" }
+                Value.Float { .. } => fail .Decode { message: "map expected" }
+                Value.Str { .. } => fail .Decode { message: "map expected" }
+                Value.Bytes { .. } => fail .Decode { message: "map expected" }
+                Value.Array { .. } => fail .Decode { message: "map expected" }
+                Value.Tuple { .. } => fail .Decode { message: "map expected" }
+                Value.Decimal { .. } => fail .Decode { message: "map expected" }
+                Value.Json { .. } => fail .Decode { message: "map expected" }
+            }
+        }
+        write_column_values_layout(mut out, parts[0], keys_flat, revision, string_offsets)?
+        write_column_values_layout(mut out, parts[1], vals_flat, revision, string_offsets)?
+        return
+    }
+    if base == "String" {
+        write_string_column(mut out, values, string_offsets)?
+        return
+    }
+    check_scalar_type(type_name)?
+    for v in values {
+        write_value_scalar(mut out, type_name, v)?
+    }
+}
+
+priv fn string_bytes(v: Value) -> [u8] fails { Error } {
+    match v {
+        Value.Str { value } => value
+        Value.Bytes { value } => value.view_of()
+        _ => fail .Decode { message: "String expects Str or Bytes" }
+    }
+}
+
+priv fn write_string_column(mut out: std.bytes.Bytes, values: Vec<Value>, string_offsets: bool) fails { Error } {
+    if string_offsets {
+        let offset: u64 = 0
+        for v in values {
+            offset += string_bytes(v)?.len()
+            out.push_u64_le(offset)
+        }
+        for v in values {
+            out.push_bytes(string_bytes(v)?)
+        }
+    } else {
+        for v in values {
+            write_bytes_string(mut out, string_bytes(v)?)
+        }
+    }
+}
+
+// Map preserves insertion order. Its entry index is the wire key (shifted
+// by one for Nullable). Repeated labels are looked up by borrowed bytes.
+priv fn dictionary_slot(mut index: Map<Vec<u8>, ()>, bytes: [u8]) -> u64 {
+    let found = index.index_of_slice_opt(bytes)
+    if found is .Some(slot) {
+        return slot
+    }
+    let slot = index.len()
+    index.insert(bytes.to_vec(), ())
+    slot
+}
+
+priv fn write_dict_entry(mut out: std.bytes.Bytes, entry: Vec<u8>, string: bool) {
+    if string {
+        write_varuint(mut out, entry.len())
+    }
+    out.push_bytes(entry.view_of())
+}
+
+priv fn write_low_cardinality(mut out: std.bytes.Bytes, type_name: str, values: Vec<Value>, revision: u64) fails { Error } {
+    let inner = type_inner(type_name)?
+    let nullable = type_base(inner) == "Nullable"
+    let dict_type = if nullable { type_inner(inner)? } else { inner.clone() }
+    if values.len() == 0 {
+        // Writes nothing, but still rejects an unsupported dictionary type.
+        write_column_values_layout(mut out, dict_type, values, revision, false)?
+        return
+    }
+    let base = type_base(dict_type)
+    let nested = base == "Array" || base == "Tuple" || base == "Map" || base == "Nullable" || base == "LowCardinality"
+    let offset: u64 = if nullable { 1 } else { 0 }
+    let index = Map.new<Vec<u8>, ()>()
+    let keys = Vec.with_capacity<u64>(values.len())
+    let scratch = std.bytes.Bytes.new()
+    let dict: Vec<Value> = []
+    let first = default_value(dict_type)?
+    if base != "String" {
+        // Validate the type and encode its default with the ordinary column codec.
+        write_column_values_layout(mut scratch, dict_type, [first.clone()], revision, false)?
+    }
+    let _ = dictionary_slot(mut index, scratch.view_of())
+    if nested {
+        if nullable {
+            dict.push(first.clone())
+        }
+        dict.push(first)
+    }
+
+    for v in values {
+        if nullable && (v is .Null) {
+            keys.push(0)
+            continue
+        }
+        let slot = if base == "String" {
+            dictionary_slot(mut index, string_bytes(v)?)
+        } else {
+            // Scalar wire bytes also capture width checks, Float32 rounding,
+            // decimal scale and the accepted alternate Bool representation.
+            scratch.clear()
+            if nested || base == "JSON" || base == "Object" {
+                write_column_values_layout(mut scratch, dict_type, [v.clone()], revision, false)?
+            } else {
+                write_value_scalar(mut scratch, dict_type, v)?
+            }
+            dictionary_slot(mut index, scratch.view_of())
+        }
+        let key = slot + offset
+        if nested && key == dict.len() {
+            dict.push(v.clone())
+        }
+        keys.push(key)
+    }
+    let entries = index.len() + offset
+    let key_code: u64 = if entries <= 256 {
+        0
+    } else if entries <= 65536 {
+        1
+    } else if entries <= 4_294_967_296 {
+        2
+    } else {
+        3
+    }
+    out.push_u64_le(0x600 | key_code)
+    out.push_u64_le(entries)
+    if nested {
+        // Nested entries need column layout across the entire dictionary.
+        write_column_values_layout(mut out, dict_type, dict, revision, false)?
+    } else {
+        let entries_bytes = index.keys_view()
+        if nullable {
+            write_dict_entry(mut out, entries_bytes[0], base == "String")
+        }
+        for entry in entries_bytes {
+            write_dict_entry(mut out, entry, base == "String")
+        }
+    }
+    out.push_u64_le(keys.len())
+    for key in keys {
+        if key_code == 0 {
+            write_u8(mut out, key.to_u8())
+        } else if key_code == 1 {
+            out.push_u16_le(key.to_u16())
+        } else if key_code == 2 {
+            out.push_u32_le(key.to_u32())
+        } else {
+            out.push_u64_le(key)
+        }
+    }
+}
+
+pub fn write_block(mut out: std.bytes.Bytes, block: Block, revision: u64) fails { Error } {
+    let rows = block.rows
+    if rows > 0 && block.columns.len() == 0 {
+        fail .Decode { message: "block has $rows rows but no columns" }
+    }
+    for col in block.columns {
+        let n = col.values.len()
+        if n != rows {
+            fail .Decode { message: "column ${col.name} has $n values, block has $rows rows" }
+        }
+    }
+    write_block_info(mut out, revision)
+    write_varuint(mut out, block.columns.len())
+    write_varuint(mut out, rows)
+    for col in block.columns {
+        write_string(mut out, col.name)
+        write_string(mut out, col.type_name)
+        if revision >= 54454 {
+            write_u8(mut out, 0)
+        }
+        // With no rows both calls write nothing; the second still checks the type.
+        write_state_prefixes(mut out, col.type_name, rows)?
+        write_column_values(mut out, col.type_name, col.values, revision)?
+    }
+}
+
+pub fn write_empty_block(mut out: std.bytes.Bytes, revision: u64) {
+    write_block_info(mut out, revision)
+    write_varuint(mut out, 0)
+    write_varuint(mut out, 0)
+}

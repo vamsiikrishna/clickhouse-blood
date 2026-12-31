@@ -1,0 +1,235 @@
+namespace clickhouse_blood
+
+// CityHash v1.0.2 (CityHash_v1_0_2), the checksum ClickHouse uses on compressed frames.
+// Ported from the MIT-licensed CityHash 1.0.2 algorithm kept in ClickHouse contrib/cityhash102.
+
+priv const K0: u64 = 0xc3a5c85c97cb3127
+priv const K1: u64 = 0xb492b66fbe98f273
+priv const K2: u64 = 0x9ae16a3b2f90404f
+priv const K3: u64 = 0xc949d7c7509e6557
+priv const KMUL: u64 = 0x9ddfea08eb382d69
+
+priv fn add(a: u64, b: u64) -> u64 {
+    std.u64.wrapping_add(a, b)
+}
+
+priv fn sub(a: u64, b: u64) -> u64 {
+    std.u64.wrapping_sub(a, b)
+}
+
+priv fn mul(a: u64, b: u64) -> u64 {
+    std.u64.wrapping_mul(a, b)
+}
+
+priv fn rotate(val: u64, shift: u64) -> u64 {
+    if shift == 0 {
+        val
+    } else {
+        std.u64.rotate_right(val, shift)
+    }
+}
+
+priv fn shift_mix(val: u64) -> u64 {
+    val ^ (val >> 47)
+}
+
+priv fn fetch64(s: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    loop (i: u64 = 0) {
+        if i == 8 {
+            break n
+        }
+        n = n | (s[at + i].to_u64() << (i * 8))
+        continue(i + 1)
+    }
+}
+
+priv fn fetch32(s: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    loop (i: u64 = 0) {
+        if i == 4 {
+            break n
+        }
+        n = n | (s[at + i].to_u64() << (i * 8))
+        continue(i + 1)
+    }
+}
+
+priv fn hash128_to_64(low: u64, high: u64) -> u64 {
+    let a = mul(low ^ high, KMUL)
+    a = a ^ (a >> 47)
+    let b = mul(high ^ a, KMUL)
+    b = b ^ (b >> 47)
+    mul(b, KMUL)
+}
+
+priv fn hash_len16(u: u64, v: u64) -> u64 {
+    hash128_to_64(u, v)
+}
+
+priv fn hash_len_0_to_16(s: [u8], at: u64, len: u64) -> u64 {
+    if len > 8 {
+        let a = fetch64(s, at)
+        let b = fetch64(s, at + len - 8)
+        return hash_len16(a, rotate(add(b, len), len)) ^ b
+    }
+    if len >= 4 {
+        let a = fetch32(s, at)
+        return hash_len16(add(len, a << 3), fetch32(s, at + len - 4))
+    }
+    if len > 0 {
+        let a = s[at]
+        let b = s[at + (len >> 1)]
+        let c = s[at + len - 1]
+        let y = a.to_u32() + (b.to_u32() << 8)
+        let z = len.to_u32() + (c.to_u32() << 2)
+        return mul(shift_mix(mul(y.to_u64(), K2) ^ mul(z.to_u64(), K3)), K2)
+    }
+    K2
+}
+
+priv fn weak_hash_len32(s: [u8], at: u64, a0: u64, b0: u64) -> (u64, u64) {
+    let w = fetch64(s, at)
+    let x = fetch64(s, at + 8)
+    let y = fetch64(s, at + 16)
+    let z = fetch64(s, at + 24)
+    let a = add(a0, w)
+    let b = rotate(add(add(b0, a), z), 21)
+    let c = a
+    a = add(a, x)
+    a = add(a, y)
+    b = add(b, rotate(a, 44))
+    (add(a, z), add(b, c))
+}
+
+priv fn city_murmur(s: [u8], at: u64, len: u64, seed_low: u64, seed_high: u64) -> (u64, u64) {
+    let a = seed_low
+    let b = seed_high
+    let c: u64 = 0
+    let d: u64 = 0
+    if len <= 16 {
+        a = mul(shift_mix(mul(a, K1)), K1)
+        c = add(mul(b, K1), hash_len_0_to_16(s, at, len))
+        let extra = if len >= 8 { fetch64(s, at) } else { c }
+        d = shift_mix(add(a, extra))
+    } else {
+        c = hash_len16(add(fetch64(s, at + len - 8), K1), a)
+        d = hash_len16(add(b, len), add(c, fetch64(s, at + len - 16)))
+        a = add(a, d)
+        let l = len - 16
+        let pos = at
+        loop (left: u64 = l, p: u64 = pos) {
+            a = a ^ mul(shift_mix(mul(fetch64(s, p), K1)), K1)
+            a = mul(a, K1)
+            b = b ^ a
+            c = c ^ mul(shift_mix(mul(fetch64(s, p + 8), K1)), K1)
+            c = mul(c, K1)
+            d = d ^ c
+            if left <= 16 {
+                break
+            }
+            continue(left - 16, p + 16)
+        }
+    }
+    a = hash_len16(a, c)
+    b = hash_len16(d, b)
+    (a ^ b, hash_len16(b, a))
+}
+
+priv fn city_hash128_with_seed(s: [u8], at: u64, len: u64, seed_low: u64, seed_high: u64) -> (u64, u64) {
+    if len < 128 {
+        return city_murmur(s, at, len, seed_low, seed_high)
+    }
+    let x = seed_low
+    let y = seed_high
+    let z = mul(len, K1)
+    let v0 = add(mul(rotate(y ^ K1, 49), K1), fetch64(s, at))
+    let v1 = add(mul(rotate(v0, 42), K1), fetch64(s, at + 8))
+    let w0 = add(mul(rotate(add(y, z), 35), K1), x)
+    let w1 = mul(rotate(add(x, fetch64(s, at + 88)), 53), K1)
+    let remain = len
+    let pos = at
+    loop (x: u64 = x, y: u64 = y, z: u64 = z, v0: u64 = v0, v1: u64 = v1, w0: u64 = w0, w1: u64 = w1, remain: u64 = remain, pos: u64 = pos) {
+        x = mul(rotate(add(add(add(x, y), v0), fetch64(s, pos + 16)), 37), K1)
+        y = mul(rotate(add(add(y, v1), fetch64(s, pos + 48)), 42), K1)
+        x = x ^ w1
+        y = y ^ v0
+        z = rotate(z ^ w0, 33)
+        let nv = weak_hash_len32(s, pos, mul(v1, K1), add(x, w0))
+        let nw = weak_hash_len32(s, pos + 32, add(z, w1), y)
+        let t = z
+        z = x
+        x = t
+        pos += 64
+        x = mul(rotate(add(add(add(x, y), nv.0), fetch64(s, pos + 16)), 37), K1)
+        y = mul(rotate(add(add(y, nv.1), fetch64(s, pos + 48)), 42), K1)
+        x = x ^ nw.1
+        y = y ^ nv.0
+        z = rotate(z ^ nw.0, 33)
+        let nv2 = weak_hash_len32(s, pos, mul(nv.1, K1), add(x, nw.0))
+        let nw2 = weak_hash_len32(s, pos + 32, add(z, nw.1), y)
+        let t2 = z
+        z = x
+        x = t2
+        pos += 64
+        remain -= 128
+        if remain < 128 {
+            y = add(y, add(mul(rotate(nw2.0, 37), K0), z))
+            x = add(x, mul(rotate(add(nv2.0, z), 49), K0))
+            let tail = remain
+            let hashed = loop (tail_done: u64 = 0, x: u64 = x, y: u64 = y, v0: u64 = nv2.0, v1: u64 = nv2.1, w0: u64 = nw2.0, w1: u64 = nw2.1) {
+                if tail_done >= tail {
+                    let hx = hash_len16(x, v0)
+                    let hy = hash_len16(y, w0)
+                    break (add(hash_len16(add(hx, v1), w1), hy), hash_len16(add(hx, w1), add(hy, v1)))
+                }
+                let next_done = tail_done + 32
+                y = add(mul(rotate(sub(y, x), 42), K0), v1)
+                w0 = add(w0, fetch64(s, pos + tail - next_done + 16))
+                x = add(mul(rotate(x, 49), K0), w0)
+                w0 = add(w0, v0)
+                let tv = weak_hash_len32(s, pos + tail - next_done, v0, v1)
+                continue(next_done, x, y, tv.0, tv.1, w0, w1)
+            }
+            break hashed
+        }
+        continue(x, y, z, nv2.0, nv2.1, nw2.0, nw2.1, remain, pos)
+    }
+}
+
+pub fn city_hash128(s: [u8]) -> (u64, u64) {
+    let len = s.len()
+    if len >= 16 {
+        city_hash128_with_seed(s, 16, len - 16, fetch64(s, 0) ^ K3, fetch64(s, 8))
+    } else if len >= 8 {
+        city_hash128_with_seed(s, 0, 0, fetch64(s, 0) ^ mul(len, K0), fetch64(s, len - 8) ^ K1)
+    } else {
+        city_hash128_with_seed(s, 0, len, K0, K1)
+    }
+}
+
+pub fn city_hash128_bytes(s: [u8]) -> Vec<u8> {
+    let h = city_hash128(s)
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(h.0)
+    out.push_u64_le(h.1)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "cityhash128 matches clickhouse compressed frame" {
+    // Captured from local ClickHouse: SELECT 1 FORMAT Native with compress=1.
+    let frame: Vec<u8> = [
+        18, 16, 135, 35, 163, 174, 33, 122, 145, 5, 25, 240, 89, 108, 38, 62,
+        144, 29, 0, 0, 0, 11, 0, 0, 0, 40, 181, 47, 253, 32, 11, 89, 0, 0,
+        1, 1, 1, 49, 5, 85, 73, 110, 116, 56, 1
+    ]
+    let body = frame.slice(16, frame.len())
+    let got = city_hash128_bytes(body.view_of())
+    loop (i: u64 = 0) {
+        if i == 16 {
+            break
+        }
+        assert got[i] == frame[i]
+        continue(i + 1)
+    }
+}

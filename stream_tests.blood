@@ -1,0 +1,152 @@
+namespace clickhouse_blood
+
+priv fn check_stream(opts: Options) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let client = connect(opts)?
+    defer client.close()
+    let rows: u64 = 0
+    let blocks: u64 = 0
+    let sql = "SELECT number FROM numbers({n:UInt64}) SETTINGS max_threads=1, max_block_size=1024"
+    let progress = client.stream_with(sql, [QueryParam.literal("n", "20001")]) { block =>
+        assert block.rows > 0
+        assert block.columns.len() == 1
+        assert block.columns[0].values.len() == block.rows
+        for v in block.columns[0].values {
+            assert v.as_u64()? == rows
+            rows += 1
+        }
+        blocks += 1
+        .Continue
+    }?
+    assert blocks > 1
+    assert rows == 20001
+    if opts.protocol is .Native {
+        assert progress.rows >= rows
+    }
+    assert !client.broken
+    assert client.deadline_ns == 0
+    assert client.query("SELECT 42")?.first_value()?.as_u64()? == 42
+}
+
+test "stream multiple native and HTTP blocks in order with parameters" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        check_stream(Options.local_native())?
+        check_stream(Options.local_http())?
+        check_stream(Options.with_compression(Options.local_native(), true))?
+        check_stream(Options.with_compression(Options.local_http(), true))?
+    }
+}
+
+test "stream compressed blocks over HTTPS, native TLS and chunked native" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let chunked = Options.local_native()
+        chunked.port = 19000
+        check_stream(Options.with_compression(chunked, true))?
+        check_stream(Options.with_compression(test_tls_options(Options.local_native(), 19440), true))?
+        check_stream(Options.with_compression(test_tls_options(Options.local_native(), 9440), true))?
+        check_stream(Options.with_compression(test_tls_options(Options.local_http(), 8443), true))?
+    }
+}
+
+priv fn check_stream_reuse(opts: Options) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let client = connect(opts)?
+    defer client.close()
+    let calls: u64 = 0
+    let _ = client.stream("SELECT number FROM numbers(0)") { _block =>
+        calls += 1
+        .Continue
+    }?
+    assert calls == 0
+
+    let rejected = try client.stream_with("SELECT 1", [QueryParam.text("a&b", "bad")]) { _block => .Continue }
+    assert rejected is .Err(.Protocol { .. })
+    assert !client.broken
+    let server = try client.stream("SELECT missing_clickhouse_blood_stream_column") { _block => .Continue }
+    assert server is .Err(.Server { .. })
+    client.ping()?
+
+    let _ = client.stream("SELECT number FROM numbers(50000) SETTINGS max_block_size=1024") { block =>
+        assert block.rows < 50000
+        calls += 1
+        .Stop
+    }?
+    assert calls == 1
+    assert !client.broken
+    assert !client.compress_in
+    assert client.http_body is .Idle
+    assert client.deadline_ns == 0
+    assert client.query("SELECT 123")?.first_value()?.as_u64()? == 123
+    client.exec("SELECT number FROM numbers(10000) SETTINGS max_block_size=512")?
+    client.ping()?
+}
+
+test "stream skips empty blocks, recovers from errors and drains on Stop" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        check_stream_reuse(Options.local_native())?
+        check_stream_reuse(Options.local_http())?
+        check_stream_reuse(Options.with_compression(Options.local_native(), true))?
+        check_stream_reuse(Options.with_compression(Options.local_http(), true))?
+    }
+}
+
+test "stream consumer errors and Cancel retire pooled connections" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let options = [Options.local_native(), Options.local_http()]
+        for opts in options {
+            let pool = Pool.open(opts.clone(), 1)
+            defer pool.close()
+            let client = pool.acquire()?
+            let sql = "SELECT number FROM numbers(50000) SETTINGS max_block_size=2048"
+            let cancelled = try client.stream(sql) { _block => .Cancel }
+            let retired = client.broken && client.deadline_ns == 0
+            pool.release(move client)
+            assert cancelled.is_ok()
+            assert retired
+            assert pool.idle.len_linear() == 0
+
+            let second = pool.acquire()?
+            let failed = try second.stream(sql) { block =>
+                if block.rows > 0 {
+                    fail Error.Decode { message: "consumer failed" }
+                }
+                .Continue
+            }
+            let broken = second.broken && second.deadline_ns == 0
+            pool.release(move second)
+            assert broken
+            assert pool.idle.len_linear() == 0
+            match failed {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message() == "consumer failed"
+            }
+
+            let third = pool.acquire()?
+            let stopped = try third.stream(sql) { _block => .Stop }
+            pool.release(move third)
+            assert stopped.is_ok()
+            assert pool.idle.len_linear() == 1
+            let last = pool.acquire()?
+            defer last.close()
+            assert last.query("SELECT 42")?.first_value()?.as_u64()? == 42
+        }
+    }
+}
+
+test "streaming unsupported columns uses the protocol recovery policy" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let options = [Options.local_native(), Options.local_http()]
+        for opts in options {
+            let client = connect(Options.with_compression(opts, true))?
+            defer client.close()
+            let query = "SELECT toUInt128(number) FROM numbers(20000) SETTINGS max_block_size=256"
+            let result = try client.stream(query) { _block => .Continue }
+            assert result is .Err(.Unsupported { .. })
+            assert client.deadline_ns == 0
+            if opts.protocol is .Http {
+                assert !client.broken
+                assert client.query("SELECT 11")?.first_value()?.as_u64()? == 11
+            } else {
+                assert client.broken
+            }
+        }
+    }
+}

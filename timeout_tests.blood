@@ -1,0 +1,89 @@
+namespace clickhouse_blood
+
+// A listening socket completes the TCP handshake but never sends a reply.
+// The test timeout guards against accidentally returning to a blocking read.
+@timeout(ms: 3000)
+test "stalled ping times out and invalidates both protocols" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        opts.query_timeout_ms = 40
+        let protocols: Vec<Protocol> = [.Http, .Native]
+        for protocol in protocols {
+            // Connect without a native handshake to exercise just the ping exchange.
+            let client = connect(opts)?
+            defer client.close()
+            client.protocol = protocol
+            let pinged = try client.ping()
+            assert pinged is .Err(.Timeout { .. })
+            assert client.deadline_ns == 0
+            assert client.broken
+        }
+    }
+}
+
+@timeout(ms: 3000)
+test "session check falls back to the connect timeout for untimed queries" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        opts.connect_timeout_ms = 40
+        opts.query_timeout_ms = 0
+        let client = connect(opts)?
+        defer client.close()
+        let _ = client.start_session()?
+        let checked = try client.check_session()
+        assert checked is .Err(.Timeout { .. })
+        assert client.deadline_ns == 0
+        assert client.broken
+    }
+}
+
+@timeout(ms: 3000)
+test "pool replaces an unresponsive idle connection" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        opts.query_timeout_ms = 40
+        let pool = Pool.open(move opts, 1)
+        defer pool.close()
+        let first = pool.acquire()?
+        let old_port = try std.sys.Net.local_port(first.fd)
+        pool.release(move first)
+        let second = pool.acquire()?
+        defer second.close()
+        let new_port = std.sys.Net.local_port(second.fd)?
+        match old_port {
+            .Ok(port) => assert port != new_port
+            .Err(_) => assert false
+        }
+    }
+}
+
+@timeout(ms: 3000)
+test "native query respects an expired deadline before sending" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        opts.query_timeout_ms = 100
+        let client = connect(opts)?
+        defer client.close()
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        client.protocol = .Native
+        client.revision = CLIENT_REVISION
+        start_deadline(mut client)
+        client.deadline_ns = 1
+        let result = try native_query(mut client, "SELECT 1", [])
+        assert result is .Err(.Timeout { .. })
+        assert std.sys.Net.readable(peer)? == 0
+    }
+}

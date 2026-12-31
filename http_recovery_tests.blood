@@ -1,0 +1,192 @@
+namespace clickhouse_blood
+
+test "http chunk size rejects overflow and missing digits" {
+    assert parse_hex("fF")? == 255
+    assert parse_hex("a;name=value")? == 10
+    assert parse_hex("FFFFFFFFFFFFFFFF")? == std.u64.MAX
+    let overflow = try parse_hex("10000000000000001")
+    assert overflow.is_err()
+    let empty = try parse_hex("")
+    assert empty.is_err()
+    let only_extension = try parse_hex(";name=value")
+    assert only_extension.is_err()
+}
+
+test "http connection persistence follows version and options" {
+    assert connection_persists("HTTP/1.1 200 OK\r\n\r\n")
+    assert connection_persists("HTTP/1.1 200 OK\r\nConnection: Keep-Alive\r\n\r\n")
+    assert !connection_persists("HTTP/1.1 200 OK\r\nconnection: Close\r\n\r\n")
+    assert !connection_persists("HTTP/1.1 200 OK\r\nConnection: keep-alive, close\r\n\r\n")
+    assert !connection_persists("HTTP/1.0 200 OK\r\n\r\n")
+    assert connection_persists("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\r\n")
+}
+
+test "http chunked body consumes every trailer" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+
+        let plain = std.bytes.of_str("3\r\nabc\r\n2;x=y\r\nde\r\n0\r\n\r\nNEXT")
+        load_memory(mut client, plain.view_of())
+        start_http_body(mut client, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?
+        let body = read_http_rest(mut client, false)?
+        assert std.text.from_utf8_lossy(body.view_of()) == "abcde"
+        assert remaining(client) == 4
+
+        let trailers = std.bytes.of_str("1\r\na\r\n0\r\nX-One: 1\r\nX-Two: 2\r\n\r\nNEXT")
+        load_memory(mut client, trailers.view_of())
+        start_http_body(mut client, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?
+        let with_trailers = read_http_rest(mut client, false)?
+        assert std.text.from_utf8_lossy(with_trailers.view_of()) == "a"
+        assert remaining(client) == 4
+
+        let truncated = std.bytes.of_str("0\r\nX-One: 1\r\n")
+        load_memory(mut client, truncated.view_of())
+        start_http_body(mut client, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?
+        let missing_end = try read_http_rest(mut client, false)
+        assert missing_end.is_err()
+    }
+}
+
+test "http response marks connections that cannot be reused" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+
+        let reusable = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        load_memory(mut client, reusable.view_of())
+        let _ = read_http_response(mut client)?
+        let _ = read_http_rest(mut client, false)?
+        assert !client.closed
+
+        let surplus = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokextra")
+        load_memory(mut client, surplus.view_of())
+        let _ = read_http_response(mut client)?
+        let _ = read_http_rest(mut client, false)?
+        assert client.closed
+
+        client.closed = false
+        let until_close = std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nrest")
+        load_memory(mut client, until_close.view_of())
+        let _ = read_http_response(mut client)?
+        let body = read_http_rest(mut client, false)?
+        assert std.text.from_utf8_lossy(body.view_of()) == "rest"
+        assert client.closed
+    }
+}
+
+test "http decode drains only its response after an unsupported type" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+
+        // One UInt128 column named "x" with one row.
+        let prefix: Vec<u8> = [1, 1, 1, 120, 7]
+        let native = std.bytes.Bytes.new()
+        native.push_bytes(prefix.view_of())
+        native.push_str("UInt128")
+        native.push_u64_le(255)
+        native.push_u64_le(0)
+        let n = native.len()
+        native.push_str("NEXT")
+        load_memory(mut client, native.view_of())
+        start_http_body(mut client, "HTTP/1.1 200 OK\r\nContent-Length: $n\r\n\r\n")?
+        begin_compress_in(mut client)
+        let decoded = try next_http_block(mut client)
+        assert decoded is .Err(.Unsupported { .. })
+        assert !client.compress_in
+        assert client.http_body is .Idle
+        assert client.closed
+        assert remaining(client) == 4
+    }
+}
+
+priv fn check_unsupported_recovery(opts: Options) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let client = connect(opts)?
+    defer client.close()
+    let unsupported = try client.query("SELECT toUInt128(255)")
+    assert unsupported.is_err()
+    assert client.query("SELECT 42")?.first_value()?.as_u64()? == 42
+    client.ping()?
+}
+
+test "http query recovers after an unsupported result type" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        check_unsupported_recovery(Options.local_http())?
+        check_unsupported_recovery(Options.with_compression(Options.local_http(), true))?
+    }
+}
+
+test "pool discards an http connection closed by the server" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let pool = Pool.open(Options.local_http(), 1)
+        defer pool.close()
+        let first = pool.acquire()?
+        let req = std.bytes.of_str("GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        let exchanged = try http_exchange(mut first, req.view_of())
+        let was_closed = first.closed
+        let reused = try first.ping()
+        pool.release(move first)
+        assert exchanged.is_ok()
+        assert was_closed
+        assert reused.is_err()
+
+        let second = pool.acquire()?
+        defer second.close()
+        assert !second.closed
+        assert second.query("SELECT 42")?.first_value()?.as_u64()? == 42
+    }
+}
+
+test "http buffered decode error leaves the connection usable" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        // Deliberately request a complete response that isn't in Native format.
+        let wrong_format = try client.query("SELECT 'x' FORMAT TabSeparated")
+        assert wrong_format is .Err(.Decode { .. })
+        assert !client.memory_only
+        assert !client.broken
+        assert client.query("SELECT 42")?.first_value()?.as_u64()? == 42
+    }
+}
+
+@timeout(ms: 3000)
+test "http partial response invalidates the connection" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = Options.local_http()
+        opts.port = std.sys.Net.local_port(listener)?
+        let client = connect(opts)?
+        defer client.close()
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let partial = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nTrailer: data\r\n")
+        std.sys.Net.send(peer, partial.view_of())?
+        std.sys.Net.shutdown_write(peer)?
+        let result = try client.query("SELECT 1")
+        assert result.is_err()
+        assert client.broken
+        let again = try client.ping()
+        assert again is .Err(.Protocol { .. })
+    }
+}
+
+test "https recovers compressed session results with settings" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let opts = test_tls_options(Options.local_http(), 8443)
+        opts.compression = true
+        opts.settings = [Setting { name: "max_threads", value: "3" }]
+        let client = connect(opts)?
+        defer client.close()
+        let _ = client.start_session()?
+        client.exec("CREATE TEMPORARY TABLE https_recovery AS SELECT 42 AS n")?
+        let unsupported = try client.query("SELECT toUInt128(255)")
+        assert unsupported is .Err(.Unsupported { .. })
+        client.check_session()?
+        let result = client.query("SELECT n FROM https_recovery WHERE toUInt64(getSetting('max_threads')) = 3")?
+        assert result.first_value()?.as_u64()? == 42
+        client.ping()?
+    }
+}

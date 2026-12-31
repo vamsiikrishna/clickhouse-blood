@@ -1,0 +1,620 @@
+namespace clickhouse_blood
+
+test "native ping and select 1" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        assert client.revision() >= 54492
+        client.ping()?
+        let result = client.query("SELECT 1")?
+        let value = result.first_value()?
+        assert value.as_u64()? == 1
+        let text = client.query("SELECT 'hello'")?
+        assert text.first_value()?.as_str()? == "hello"
+    }
+}
+
+test "http ping and select 1" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        client.ping()?
+        let result = client.query("SELECT 1")?
+        let value = result.first_value()?
+        assert value.as_u64()? == 1
+    }
+}
+
+test "native select string" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let result = client.query("SELECT 'hello'")?
+        let value = result.first_value()?
+        assert value.as_str()? == "hello"
+    }
+}
+
+test "http select string" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        let result = client.query("SELECT 'hello'")?
+        let value = result.first_value()?
+        assert value.as_str()? == "hello"
+    }
+}
+
+test "native sql insert round trip" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        client.exec("DROP TABLE IF EXISTS clickhouse_blood_t")?
+        client.exec("CREATE TABLE clickhouse_blood_t (id UInt64, name String) ENGINE = Memory")?
+        client.exec("INSERT INTO clickhouse_blood_t VALUES (7, 'blood')")?
+        let result = client.query("SELECT name FROM clickhouse_blood_t WHERE id = 7")?
+        let value = result.first_value()?
+        assert value.as_str()? == "blood"
+        client.exec("DROP TABLE clickhouse_blood_t")?
+    }
+}
+
+test "native nested types" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let result = client.query("SELECT [1, 2, 3], (1, 'a'), map('k', 9), toDecimal64('1.25', 2), CAST('x', 'LowCardinality(String)'), CAST('{\"a\":1}', 'JSON')")?
+        let block = result.blocks.get_cloned(0) ?? fail Error.Decode { message: "no block" }
+        let data = if block.rows == 0 {
+            result.blocks.get_cloned(1) ?? fail Error.Decode { message: "no data block" }
+        } else {
+            block
+        }
+        let arr = data.columns.get_cloned(0) ?? fail Error.Decode { message: "no array col" }
+        let items = arr.values.get_cloned(0) ?? fail Error.Decode { message: "no array" }
+        assert items.as_array()?.len() == 3
+        let lc = data.columns.get_cloned(4) ?? fail Error.Decode { message: "no lc col" }
+        let lc_val = lc.values.get_cloned(0) ?? fail Error.Decode { message: "no lc" }
+        assert lc_val.as_str()? == "x"
+        let js = data.columns.get_cloned(5) ?? fail Error.Decode { message: "no json col" }
+        let js_val = js.values.get_cloned(0) ?? fail Error.Decode { message: "no json" }
+        assert js_val.as_str()? == "{\"a\":1}"
+    }
+}
+
+test "native compressed query" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.with_compression(Options.local_native(), true))?
+        defer client.close()
+        let result = client.query("SELECT 42")?
+        assert result.first_value()?.as_u64()? == 42
+    }
+}
+
+test "http compressed query" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.with_compression(Options.local_http(), true))?
+        defer client.close()
+        let result = client.query("SELECT 42")?
+        assert result.first_value()?.as_u64()? == 42
+    }
+}
+
+test "native binary insert" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        client.exec("DROP TABLE IF EXISTS clickhouse_blood_bin")?
+        client.exec("CREATE TABLE clickhouse_blood_bin (id UInt64, name String) ENGINE = Memory")?
+        let block = Block {
+            rows: 1
+            columns: [
+                Column { name: "id", type_name: "UInt64", values: [.UInt { value: 11 }] }
+                Column { name: "name", type_name: "String", values: [.Str { value: "bin" }] }
+            ]
+        }
+        client.insert("clickhouse_blood_bin", block)?
+        let result = client.query("SELECT name FROM clickhouse_blood_bin WHERE id = 11")?
+        assert result.first_value()?.as_str()? == "bin"
+        client.exec("DROP TABLE clickhouse_blood_bin")?
+    }
+}
+
+test "http binary insert" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        client.exec("DROP TABLE IF EXISTS clickhouse_blood_http_bin")?
+        client.exec("CREATE TABLE clickhouse_blood_http_bin (id UInt64, name String) ENGINE = Memory")?
+        let block = Block {
+            rows: 1
+            columns: [
+                Column { name: "id", type_name: "UInt64", values: [.UInt { value: 12 }] }
+                Column { name: "name", type_name: "String", values: [.Str { value: "httpbin" }] }
+            ]
+        }
+        client.insert("clickhouse_blood_http_bin", block)?
+        let result = client.query("SELECT name FROM clickhouse_blood_http_bin WHERE id = 12")?
+        assert result.first_value()?.as_str()? == "httpbin"
+        client.exec("DROP TABLE clickhouse_blood_http_bin")?
+    }
+}
+
+test "native pool ping" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let pool = Pool.open(Options.local_native(), 2)
+        defer pool.close()
+        let client = pool.acquire()?
+        let pinged = try client.ping()
+        match pinged {
+            .Ok(_) => pool.release(move client)
+            .Err(e) => {
+                client.close()
+                fail e
+            }
+        }
+    }
+}
+
+test "http query trailing semicolon" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        let result = client.query("SELECT 1;")?
+        assert result.first_value()?.as_u64()? == 1
+    }
+}
+
+test "http auth failure" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let opts = Options.with_auth(Options.local_http(), "default", "wrong-password")
+        let client = connect(opts)?
+        defer client.close()
+        let failed = try client.query("SELECT 1")
+        assert failed.is_err()
+    }
+}
+
+test "native decimal128 and nested lowcardinality" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let dec = client.query("SELECT toDecimal128('1.25', 2)")?
+        assert dec.first_value()?.as_str()? == "125"
+        let nested = client.query("SELECT [CAST('a', 'LowCardinality(String)')]")?
+        let value = nested.first_value()?
+        let items = value.as_array()?
+        let first = items.get_cloned(0) ?? fail Error.Decode { message: "missing lc item" }
+        assert first.as_str()? == "a"
+    }
+}
+
+test "native binary insert nested types" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        client.exec("DROP TABLE IF EXISTS clickhouse_blood_nested")?
+        client.exec("CREATE TABLE clickhouse_blood_nested (id UInt64, name Nullable(String), tags Map(String, UInt8), label LowCardinality(String), amount Decimal(38, 2), payload Array(JSON)) ENGINE = Memory")?
+        let block = Block {
+            rows: 2
+            columns: [
+                Column { name: "id", type_name: "UInt64", values: [.UInt { value: 1 }, .UInt { value: 2 }] }
+                Column { name: "name", type_name: "Nullable(String)", values: [.Null, .Str { value: "ok" }] }
+                Column { name: "tags", type_name: "Map(String, UInt8)", values: [.Map { keys: [.Str { value: "k" }], values: [.UInt { value: 9 }] }, .Map { keys: [], values: [] }] }
+                Column { name: "label", type_name: "LowCardinality(String)", values: [.Str { value: "a" }, .Str { value: "b" }] }
+                Column { name: "amount", type_name: "Decimal(38, 2)", values: [.Decimal { unscaled: "125", scale: 2 }, .Decimal { unscaled: "-50", scale: 2 }] }
+                Column { name: "payload", type_name: "Array(JSON)", values: [.Array { values: [] }, .Array { values: [.Json { text: "{\"a\":1}" }] }] }
+            ]
+        }
+        client.insert("clickhouse_blood_nested", block)?
+        let names = client.query("SELECT name FROM clickhouse_blood_nested ORDER BY id")?
+        let data = names.blocks.get_cloned(names.blocks.len() - 1) ?? fail Error.Decode { message: "no name block" }
+        let col = data.columns.get_cloned(0) ?? fail Error.Decode { message: "no name col" }
+        assert (col.values.get_cloned(0) ?? fail Error.Decode { message: "name0" }) is .Null
+        assert (col.values.get_cloned(1) ?? fail Error.Decode { message: "name1" }).as_str()? == "ok"
+        let amount = client.query("SELECT amount FROM clickhouse_blood_nested WHERE id = 1")?
+        assert amount.first_value()?.as_str()? == "125"
+        let label = client.query("SELECT label FROM clickhouse_blood_nested WHERE id = 2")?
+        assert label.first_value()?.as_str()? == "b"
+        let tag = client.query("SELECT tags['k'] FROM clickhouse_blood_nested WHERE id = 1")?
+        assert tag.first_value()?.as_u64()? == 9
+        client.exec("DROP TABLE clickhouse_blood_nested")?
+    }
+}
+
+test "http session keeps temporary table" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        let session = client.start_session()?
+        assert session.len() > 0
+        client.exec("CREATE TEMPORARY TABLE clickhouse_blood_sess (id UInt64)")?
+        client.exec("INSERT INTO clickhouse_blood_sess VALUES (42)")?
+        client.check_session()?
+        let result = client.query("SELECT id FROM clickhouse_blood_sess")?
+        assert result.first_value()?.as_u64()? == 42
+    }
+}
+
+test "http temporary table needs a session" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        let created = try client.exec("CREATE TEMPORARY TABLE clickhouse_blood_nosess (id UInt64)")
+        if created is .Ok(_) {
+            let selected = try client.query("SELECT id FROM clickhouse_blood_nosess")
+            assert selected.is_err()
+        }
+    }
+}
+
+priv fn test_tls_options(opts: Options, port: u16) -> Options needs { std.sys.Env } {
+    let ca = std.sys.Env.var("CLICKHOUSE_BLOOD_TEST_CA_FILE") ?? "testdata/tls/ca.crt"
+    let secure = Options.with_tls(opts, ca, "localhost")
+    secure.port = port
+    secure
+}
+
+test "https ping and select 1" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let secure = test_tls_options(Options.local_http(), 8443)
+        let client = connect(secure)?
+        defer client.close()
+        client.ping()?
+        let result = client.query("SELECT 1")?
+        assert result.first_value()?.as_u64()? == 1
+    }
+}
+
+test "native tls ping and select 1" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let secure = test_tls_options(Options.local_native(), 9440)
+        let client = connect(secure)?
+        defer client.close()
+        client.ping()?
+        let result = client.query("SELECT 1")?
+        assert result.first_value()?.as_u64()? == 1
+    }
+}
+
+test "native query parameters" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let result = client.query_with("SELECT {id:UInt64}, {name:String}, {missing:Nullable(UInt8)}", [
+            QueryParam.literal("id", "7"),
+            QueryParam.text("name", "O'Brien"),
+            QueryParam.null("missing")
+        ])?
+        let value = result.first_value()?
+        assert value.as_u64()? == 7
+        let block = result.blocks.get_cloned(result.blocks.len() - 1) ?? fail Error.Decode { message: "no block" }
+        let name = block.columns.get_cloned(1) ?? fail Error.Decode { message: "no name" }
+        assert (name.values.get_cloned(0) ?? fail Error.Decode { message: "name" }).as_str()? == "O'Brien"
+        let missing = block.columns.get_cloned(2) ?? fail Error.Decode { message: "no missing" }
+        assert (missing.values.get_cloned(0) ?? fail Error.Decode { message: "missing" }) is .Null
+    }
+}
+
+test "native parameter escapes" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let result = client.query_with("SELECT {s:String}", [
+            QueryParam.text("s", "a\\b")
+        ])?
+        let got = result.first_value()?.as_str()?
+        assert got == "a\\b"
+        let tabbed = client.query_with("SELECT {s:String}", [
+            QueryParam.text("s", "a\tb")
+        ])?
+        assert tabbed.first_value()?.as_str()? == "a\tb"
+        let lined = client.query_with("SELECT {s:String}", [
+            QueryParam.text("s", "a\nb")
+        ])?
+        assert lined.first_value()?.as_str()? == "a\nb"
+        let pinged = try client.ping()
+        assert pinged is .Ok(_)
+    }
+}
+
+test "native parameter rejection keeps connection" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let failed = try client.query_with("SELECT {s:String}", [
+            QueryParam.text("bad&name", "x")
+        ])
+        assert failed.is_err()
+        let result = client.query("SELECT 1")?
+        assert result.first_value()?.as_u64()? == 1
+    }
+}
+
+test "http query parameters" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        let result = client.query_with("SELECT {id:UInt64}, {name:String}", [
+            QueryParam.literal("id", "9"),
+            QueryParam.text("name", "O'Brien")
+        ])?
+        let block = result.blocks.get_cloned(result.blocks.len() - 1) ?? fail Error.Decode { message: "no block" }
+        let id = block.columns.get_cloned(0) ?? fail Error.Decode { message: "no id" }
+        assert (id.values.get_cloned(0) ?? fail Error.Decode { message: "id" }).as_u64()? == 9
+        let name = block.columns.get_cloned(1) ?? fail Error.Decode { message: "no name" }
+        assert (name.values.get_cloned(0) ?? fail Error.Decode { message: "name" }).as_str()? == "O'Brien"
+    }
+}
+
+test "native chunked ping query and strings" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let opts = Options.local_native()
+        let chunked = Options {
+            host: opts.host.clone()
+            port: 19000
+            database: opts.database.clone()
+            user: opts.user.clone()
+            password: opts.password.clone()
+            protocol: opts.protocol
+            connect_timeout_ms: opts.connect_timeout_ms
+            query_timeout_ms: opts.query_timeout_ms
+            retry_attempts: opts.retry_attempts
+            secure: opts.secure
+            compression: opts.compression
+            settings: opts.settings.clone()
+            session_id: opts.session_id.clone()
+            session_timeout_s: opts.session_timeout_s
+            tls_ca_file: opts.tls_ca_file.clone()
+            tls_server_name: opts.tls_server_name.clone()
+            hosts: opts.hosts.clone()
+        }
+        let client = connect(chunked)?
+        defer client.close()
+        client.ping()?
+        let result = client.query("SELECT 1")?
+        assert result.first_value()?.as_u64()? == 1
+        let text = client.query("SELECT 'hello'")?
+        assert text.first_value()?.as_str()? == "hello"
+        let many = client.query("SELECT arrayJoin(['alpha', 'beta', 'gamma'])")?
+        let block = many.blocks.get_cloned(many.blocks.len() - 1) ?? fail Error.Decode { message: "no block" }
+        let col = block.columns.get_cloned(0) ?? fail Error.Decode { message: "no column" }
+        assert col.values.len() == 3
+        assert (col.values.get_cloned(0) ?? fail Error.Decode { message: "row" }).as_str()? == "alpha"
+        assert (col.values.get_cloned(2) ?? fail Error.Decode { message: "row" }).as_str()? == "gamma"
+        let big = client.query("SELECT concat(repeat('x', 600000), repeat('y', 600000))")?
+        assert big.first_value()?.as_str()?.len() == 1200000
+        let failed = try client.query("SELECT missing_clickhouse_blood_column")
+        match failed {
+            .Ok(_) => fail Error.Protocol { message: "expected server error" }
+            .Err(e) => assert e.message().contains("missing_clickhouse_blood_column")
+        }
+        client.ping()?
+        let again = client.query("SELECT 1")?
+        assert again.first_value()?.as_u64()? == 1
+        client.exec("DROP TABLE IF EXISTS clickhouse_blood_chunked_bin")?
+        client.exec("CREATE TABLE clickhouse_blood_chunked_bin (id UInt64, name String) ENGINE = Memory")?
+        let payload = std.bytes.Bytes.new()
+        loop (i: u64 = 0) {
+            if i >= 1200000 {
+                break
+            }
+            payload.push_byte(122)
+            continue(i + 1)
+        }
+        let inserted_block = Block {
+            rows: 1
+            columns: [
+                Column { name: "id", type_name: "UInt64", values: [.UInt { value: 3 }] }
+                Column { name: "name", type_name: "String", values: [.Str { value: std.text.from_utf8_lossy(payload.view_of()) }] }
+            ]
+        }
+        client.insert("clickhouse_blood_chunked_bin", inserted_block)?
+        let inserted = client.query("SELECT length(name) FROM clickhouse_blood_chunked_bin WHERE id = 3")?
+        assert inserted.first_value()?.as_u64()? == 1200000
+        client.exec("DROP TABLE clickhouse_blood_chunked_bin")?
+    }
+}
+
+test "native missing column returns server error" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let failed = try client.query("SELECT missing_clickhouse_blood_column")
+        match failed {
+            .Ok(_) => fail Error.Protocol { message: "expected server error" }
+            .Err(e) => assert e.message().contains("missing_clickhouse_blood_column")
+        }
+        client.ping()?
+        let again = client.query("SELECT 1")?
+        assert again.first_value()?.as_u64()? == 1
+    }
+}
+
+test "native tls chunked ping and select 1" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let secure = test_tls_options(Options.local_native(), 19440)
+        let client = connect(secure)?
+        defer client.close()
+        client.ping()?
+        let result = client.query("SELECT 1")?
+        assert result.first_value()?.as_u64()? == 1
+        let text = client.query("SELECT 'chunked-tls'")?
+        assert text.first_value()?.as_str()? == "chunked-tls"
+    }
+}
+
+test "http connection reusable after query error" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        let failed = try client.query("SELECT missing_clickhouse_blood_column")
+        assert failed.is_err()
+        let result = client.query("SELECT 1")?
+        assert result.first_value()?.as_u64()? == 1
+    }
+}
+
+test "native connection reusable after insert error" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let block = Block {
+            rows: 1
+            columns: [
+                Column { name: "id", type_name: "UInt64", values: [.UInt { value: 1 }] }
+            ]
+        }
+        let failed = try client.insert("missing_clickhouse_blood_table", block)
+        assert failed.is_err()
+        let pinged = try client.ping()
+        assert pinged.is_err()
+        let fresh = connect(Options.local_native())?
+        defer fresh.close()
+        let result = fresh.query("SELECT 1")?
+        assert result.first_value()?.as_u64()? == 1
+    }
+}
+
+test "native connect fails over to a live host" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let opts = Options.with_hosts(Options.local_native(), [
+            Endpoint { host: "127.0.0.1", port: 19001 }
+            Endpoint { host: "127.0.0.1", port: 9000 }
+        ])
+        let client = connect(opts)?
+        defer client.close()
+        let result = client.query("SELECT 1")?
+        assert result.first_value()?.as_u64()? == 1
+    }
+}
+
+test "native connect fails over after a stalled handshake" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let timed = Options.with_hosts(Options.local_native(), [
+            Endpoint { host: "127.0.0.1", port: std.sys.Net.local_port(listener)? }
+            Endpoint { host: "127.0.0.1", port: 9000 }
+        ])
+        timed.connect_timeout_ms = 400
+        timed.retry_attempts = 1
+        let started = std.sys.Clock.now()
+        let client = connect(timed)?
+        defer client.close()
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed >= 300_000_000
+        let result = client.query("SELECT 1")?
+        assert result.first_value()?.as_u64()? == 1
+    }
+}
+
+test "http connect fails over to a live host" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let opts = Options.with_hosts(Options.local_http(), [
+            Endpoint { host: "127.0.0.1", port: 18124 }
+            Endpoint { host: "127.0.0.1", port: 8123 }
+        ])
+        let client = connect(opts)?
+        defer client.close()
+        let result = client.query("SELECT 1")?
+        assert result.first_value()?.as_u64()? == 1
+    }
+}
+
+test "native broken connection rejects buffered reuse" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let failed = try client.query("SELECT CAST(1, 'Int128')")
+        match failed {
+            .Ok(_) => fail Error.Protocol { message: "expected unsupported type" }
+            .Err(e) => assert e.message().contains("Int128") || e.message().contains("unsupported")
+        }
+        let pinged = try client.ping()
+        match pinged {
+            .Ok(_) => fail Error.Protocol { message: "broken connection answered ping" }
+            .Err(e) => assert e.message() == "connection is unusable after a previous protocol error"
+        }
+        let queried = try client.query("SELECT 1")
+        match queried {
+            .Ok(_) => fail Error.Protocol { message: "broken connection answered query" }
+            .Err(e) => assert e.message() == "connection is unusable after a previous protocol error"
+        }
+    }
+}
+
+test "native ping and untimed write after connect" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let opts = Options.local_native()
+        let untimed = Options {
+            host: opts.host.clone()
+            port: opts.port
+            hosts: opts.hosts.clone()
+            database: opts.database.clone()
+            user: opts.user.clone()
+            password: opts.password.clone()
+            protocol: opts.protocol
+            connect_timeout_ms: opts.connect_timeout_ms
+            query_timeout_ms: 0
+            retry_attempts: opts.retry_attempts
+            secure: opts.secure
+            compression: opts.compression
+            settings: opts.settings.clone()
+            session_id: opts.session_id.clone()
+            session_timeout_s: opts.session_timeout_s
+            tls_ca_file: opts.tls_ca_file.clone()
+            tls_server_name: opts.tls_server_name.clone()
+        }
+        let client = connect(untimed)?
+        defer client.close()
+        client.ping()?
+        client.exec("DROP TABLE IF EXISTS clickhouse_blood_untimed")?
+        client.exec("CREATE TABLE clickhouse_blood_untimed (id UInt64, name String) ENGINE = Memory")?
+        let payload = std.bytes.Bytes.new()
+        loop (i: u64 = 0) {
+            if i >= 200000 {
+                break
+            }
+            payload.push_byte(97)
+            continue(i + 1)
+        }
+        let block = Block {
+            rows: 1
+            columns: [
+                Column { name: "id", type_name: "UInt64", values: [.UInt { value: 1 }] }
+                Column { name: "name", type_name: "String", values: [.Str { value: std.text.from_utf8_lossy(payload.view_of()) }] }
+            ]
+        }
+        client.insert("clickhouse_blood_untimed", block)?
+        let result = client.query("SELECT length(name) FROM clickhouse_blood_untimed WHERE id = 1")?
+        assert result.first_value()?.as_u64()? == 200000
+        client.exec("DROP TABLE clickhouse_blood_untimed")?
+    }
+}
+
+test "native compressed insert reads table columns and stays usable" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let opts = Options.with_compression(Options.local_native(), true)
+        let client = connect(opts)?
+        defer client.close()
+        client.exec("CREATE TEMPORARY TABLE clickhouse_blood_compressed (s String)")?
+        let sizes: Vec<u64> = [10, 2000, 200000, 1200000]
+        for size in sizes {
+            let payload = Vec.filled<u8>(size, 255)
+            let block = Block {
+                rows: 1
+                columns: [
+                    Column { name: "s", type_name: "String", values: [.Bytes { value: payload }] }
+                ]
+            }
+            client.insert("clickhouse_blood_compressed", block)?
+        }
+        let result = client.query("SELECT length(s) FROM clickhouse_blood_compressed ORDER BY length(s)")?
+        assert result.row_count() == sizes.len()
+        assert result.first_value()?.as_u64()? == 10
+        let total = client.query("SELECT sum(length(s)) FROM clickhouse_blood_compressed")?
+        assert total.first_value()?.as_u64()? == 1402010
+        client.ping()?
+    }
+}

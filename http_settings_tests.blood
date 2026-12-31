@@ -1,0 +1,171 @@
+namespace clickhouse_blood
+
+priv fn setting(name: str, value: str) -> Setting {
+    Setting { name: name.clone(), value: value.clone() }
+}
+
+/// Failure message, or "" when the name was accepted.
+priv fn setting_rejection(name: str) -> str {
+    let result = try http_settings_query([setting(name, "1")])
+    match result {
+        .Ok(_) => ""
+        .Err(e) => e.message()
+    }
+}
+
+test "http settings are percent encoded" {
+    assert http_settings_query([])? == ""
+    let query = http_settings_query([
+        setting("max_block_size", "1234"),
+        setting("log_comment", "a b&c=d%+#\r\né"),
+        setting("SQL_custom.name", "")
+    ])?
+    assert query == "&max_block_size=1234&log_comment=a%20b%26c%3dd%25%2b%23%0d%0a%c3%a9&SQL_custom.name="
+}
+
+test "http settings keep only the last duplicate" {
+    let query = http_settings_query([
+        setting("max_threads", "1"),
+        setting("max_block_size", "10"),
+        setting("max_threads", "2"),
+        setting("max_threads", "3")
+    ])?
+    assert query == "&max_block_size=10&max_threads=3"
+}
+
+test "http settings follow session parameters" {
+    let opts = Options.with_session(Options.local_http(), "s 1", 30)
+    opts.settings = [setting("max_threads", "2")]
+    assert http_option_params(opts)? == "&session_id=s%201&session_timeout=30&max_threads=2"
+}
+
+test "http settings reject malformed names" {
+    let bad: Vec<str> = ["", "a b", "a&b", "a=b", "a?b", "a%62", "a#b", "a-b", "a\r\nb", "é", "1a", ".a"]
+    for name in bad {
+        assert setting_rejection(name) != ""
+    }
+}
+
+test "http settings reject driver owned names" {
+    let reserved: Vec<str> = [
+        "query", "database", "default_format", "output_format_native_write_json_as_string",
+        "compress", "decompress", "session_id", "session_timeout", "session_check", "close_session",
+        "user", "password", "quota_key", "role", "query_id", "stacktrace",
+        "buffer_size", "wait_end_of_query", "client_protocol_version", "Password", "QUERY"
+    ]
+    for name in reserved {
+        assert setting_rejection(name).contains("reserved")
+    }
+    assert setting_rejection("param_id").contains("param_")
+    assert setting_rejection("PARAM_id").contains("param_")
+    // Only whole names and the param_ prefix are reserved.
+    assert setting_rejection("max_query_size") == ""
+    assert setting_rejection("parallel_replicas_count") == ""
+}
+
+test "http rejected setting is not echoed and keeps connection usable" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let opts = Options.local_http()
+        opts.settings = [setting("password", "sensitive-test-value")]
+        let client = connect(opts)?
+        defer client.close()
+        let queried = try client.query("SELECT 1")
+        match queried {
+            .Ok(_) => fail Error.Protocol { message: "expected a rejected setting" }
+            .Err(e) => assert !e.message().contains("sensitive-test-value")
+        }
+        let executed = try client.exec("SELECT 1")
+        assert executed.is_err()
+        let block = Block {
+            rows: 1
+            columns: [Column { name: "n", type_name: "UInt8", values: [.UInt { value: 1 }] }]
+        }
+        let inserted = try client.insert("clickhouse_blood_never_created", block)
+        match inserted {
+            .Ok(_) => fail Error.Protocol { message: "expected a rejected setting" }
+            .Err(e) => assert e.message().contains("reserved")
+        }
+        client.options.settings = []
+        assert client.query("SELECT 1")?.first_value()?.as_u64()? == 1
+    }
+}
+
+priv fn check_query_settings(opts: Options) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let configured = opts.clone()
+    configured.settings = [
+        setting("max_block_size", "1111"),
+        setting("log_comment", "a b&c=d%+#é"),
+        setting("max_block_size", "1234")
+    ]
+    configured.settings.push(setting("max_threads", "3"))
+    let client = connect(configured)?
+    defer client.close()
+    assert client.query("SELECT toUInt64(getSetting('max_threads'))")?.first_value()?.as_u64()? == 3
+    assert client.query("SELECT getSetting('max_block_size')")?.first_value()?.as_u64()? == 1234
+    assert client.query("SELECT getSetting('log_comment')")?.first_value()?.as_str()? == "a b&c=d%+#é"
+    let bound = client.query_with("SELECT concat(getSetting('log_comment'), {s:String})", [QueryParam.text("s", "!")])?
+    assert bound.first_value()?.as_str()? == "a b&c=d%+#é!"
+}
+
+test "http query applies settings" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        check_query_settings(Options.local_http())?
+        check_query_settings(Options.with_compression(Options.local_http(), true))?
+    }
+}
+
+test "native query applies the same settings" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        check_query_settings(Options.local_native())?
+    }
+}
+
+test "http exec applies settings" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        let _ = client.start_session()?
+        client.exec("CREATE TEMPORARY TABLE clickhouse_blood_exec_settings (label String) ENGINE = Memory")?
+        client.options.settings = [setting("log_comment", "exec & label")]
+        client.exec("INSERT INTO clickhouse_blood_exec_settings SELECT getSetting('log_comment')")?
+        client.exec_with("INSERT INTO clickhouse_blood_exec_settings SELECT concat(getSetting('log_comment'), {s:String})", [QueryParam.text("s", "!")])?
+        client.options.settings = []
+        let labels = client.query("SELECT arrayStringConcat(arraySort(groupArray(label)), ',') FROM clickhouse_blood_exec_settings")?
+        assert labels.first_value()?.as_str()? == "exec & label,exec & label!"
+    }
+}
+
+priv fn check_insert_settings(opts: Options) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let client = connect(opts)?
+    defer client.close()
+    let id = client.start_session()?
+    client.exec("CREATE TEMPORARY TABLE clickhouse_blood_insert_settings (n UInt8, label String DEFAULT getSetting('log_comment')) ENGINE = Memory")?
+    let block = Block {
+        rows: 1
+        columns: [Column { name: "n", type_name: "UInt8", values: [.UInt { value: 7 }] }]
+    }
+    // The omitted column is filled from the settings of the INSERT itself.
+    client.options.settings = [setting("log_comment", "insert & label")]
+    client.insert("clickhouse_blood_insert_settings (n)", block)?
+    client.options.settings = []
+    assert client.query("SELECT label FROM clickhouse_blood_insert_settings WHERE n = 7")?.first_value()?.as_str()? == "insert & label"
+
+    // The server may close after refusing an unread body, so use a separate connection.
+    let restricted = Options.with_session(opts, id, 60)
+    restricted.settings = [setting("max_threads", "invalid-number")]
+    let reader = connect(restricted)?
+    defer reader.close()
+    let refused = try reader.insert("clickhouse_blood_insert_settings (n)", block)
+    match refused {
+        .Ok(_) => fail Error.Protocol { message: "expected ClickHouse to reject invalid max_threads" }
+        .Err(e) => assert e is .Server { .. }
+    }
+    assert client.query("SELECT count() FROM clickhouse_blood_insert_settings")?.first_value()?.as_u64()? == 1
+}
+
+test "http insert applies settings with and without compression" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        check_insert_settings(Options.local_http())?
+        check_insert_settings(Options.with_compression(Options.local_http(), true))?
+    }
+}

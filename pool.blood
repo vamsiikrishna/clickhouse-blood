@@ -1,0 +1,72 @@
+namespace clickhouse_blood
+
+pub linear struct Pool {
+    opts: Options
+    id: str
+    idle: Vec<Client>
+    max_idle: u64
+}
+
+pub fn Pool.open(move opts: Options, max_idle: u64) -> Pool {
+    Pool {
+        opts: opts
+        id: ""
+        idle: Vec.new_linear()
+        max_idle: if max_idle == 0 { 1 } else { max_idle }
+    }
+}
+
+pub fn Pool.acquire(mut p: Pool) -> Client needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    if p.opts.protocol is .Http && p.opts.session_id.len() > 0 {
+        fail .Protocol { message: "a pool cannot share an HTTP session ID; call start_session after acquire" }
+    }
+    if p.id.len() == 0 {
+        p.id = random_uuid()?
+    }
+    loop {
+        if p.idle.len_linear() == 0 {
+            break
+        }
+        let client = p.idle.pop_linear() catch {
+            std.NotFound { .. } => break
+        }
+        let pinged = try client.ping()
+        if pinged is .Ok(_) && !client.closed {
+            return client
+        }
+        client.close()
+    }
+    let client = connect(p.opts)?
+    client.pool_id = p.id.clone()
+    client
+}
+
+pub fn Pool.release(mut p: Pool, move client: Client) needs { std.sys.Net } {
+    if p.id.len() == 0 || client.pool_id != p.id || client.broken || client.closed ||
+        client.memory_only || remaining(client) > 0 || client.chunk_left != 0 || client.deadline_ns != 0 ||
+        client.options.session_id.len() > 0 || p.idle.len_linear() >= p.max_idle {
+        client.close()
+    } else {
+        p.idle.push_linear(move client)
+    }
+}
+
+pub fn Pool.close(move p: Pool) needs { std.sys.Net } {
+    let Pool { opts: _, id: _, idle, max_idle: _ } = p
+    idle.drain_with() { move client =>
+        client.close()
+    }
+}
+
+// A native connection owns its session. Keep it eligible for reuse only when
+// the statement is clearly a single SELECT. Ambiguous SQL costs a reconnect.
+priv fn note_pool_query(mut c: Client, sql: str) {
+    if c.pool_id.len() == 0 {
+        return
+    }
+    let text = sql.trim()
+    let select = text.starts_with("SELECT ") || text.starts_with("select ") || std.text.ascii_lower_str(text).starts_with("select ")
+    if !select || text.contains(";") {
+        c.pool_id = ""
+    }
+}

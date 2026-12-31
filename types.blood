@@ -1,0 +1,169 @@
+namespace clickhouse_blood
+
+@derive(std.Show)
+pub enum Value {
+    Null
+    Bool { value: bool }
+    UInt { value: u64 }
+    Int { value: i64 }
+    Float { value: f64 }
+    Str { value: str }
+    Bytes { value: Vec<u8> }
+    Array { values: Vec<Value> }
+    Tuple { values: Vec<Value> }
+    Map { keys: Vec<Value>, values: Vec<Value> }
+    Decimal { unscaled: str, scale: u64 }
+    Json { text: str }
+}
+
+@derive(std.Show)
+pub struct Column {
+    pub name: str
+    pub type_name: str
+    pub values: Vec<Value>
+}
+
+@derive(std.Show)
+pub struct Block {
+    pub columns: Vec<Column>
+    pub rows: u64
+}
+
+@derive(std.Show, Copy)
+pub struct Progress {
+    pub rows: u64
+    pub bytes: u64
+    pub total_rows: u64
+    pub total_bytes: u64
+    pub wrote_rows: u64
+    pub wrote_bytes: u64
+    pub elapsed_ns: u64
+}
+
+@derive(std.Show)
+pub struct QueryResult {
+    pub blocks: Vec<Block>
+    pub progress: Progress
+}
+
+@derive(std.Show)
+pub struct Setting {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Show)
+pub enum ParamValue {
+    Literal { text: str }
+    Text { text: str }
+    Null
+}
+
+@derive(std.Show)
+pub struct QueryParam {
+    pub name: str
+    pub value: ParamValue
+}
+
+pub fn QueryParam.literal(name: str, text: str) -> QueryParam {
+    QueryParam { name: name.clone(), value: .Literal { text: text.clone() } }
+}
+
+pub fn QueryParam.text(name: str, text: str) -> QueryParam {
+    QueryParam { name: name.clone(), value: .Text { text: text.clone() } }
+}
+
+pub fn QueryParam.null(name: str) -> QueryParam {
+    QueryParam { name: name.clone(), value: .Null }
+}
+
+pub fn empty_progress() -> Progress {
+    Progress {
+        rows: 0
+        bytes: 0
+        total_rows: 0
+        total_bytes: 0
+        wrote_rows: 0
+        wrote_bytes: 0
+        elapsed_ns: 0
+    }
+}
+
+pub fn QueryResult.row_count(r: QueryResult) -> u64 {
+    let n: u64 = 0
+    for b in r.blocks {
+        n += b.rows
+    }
+    n
+}
+
+pub fn QueryResult.first_value(r: QueryResult) -> Value fails { Error } {
+    if r.blocks.len() == 0 {
+        fail .Decode { message: "empty result" }
+    }
+    // Borrow blocks and columns; only the returned cell is cloned.
+    for block in r.blocks {
+        if block.rows > 0 && block.columns.len() > 0 {
+            return block.columns[0].values.get_cloned(0) ?? fail .Decode { message: "no rows" }
+        }
+    }
+    fail .Decode { message: "no rows" }
+}
+
+pub fn Value.as_u64(v: Value) -> u64 fails { Error } {
+    match v {
+        Value.UInt { value } => value
+        Value.Int { value } => {
+            if value < 0 {
+                fail .Decode { message: "negative int" }
+            }
+            value.to_u64()
+        }
+        Value.Bool { value } => if value { 1 } else { 0 }
+        Value.Null => fail .Decode { message: "null is not u64" }
+        Value.Float { .. } => fail .Decode { message: "float is not u64" }
+        Value.Str { .. } => fail .Decode { message: "string is not u64" }
+        Value.Bytes { .. } => fail .Decode { message: "bytes are not u64" }
+        Value.Array { .. } => fail .Decode { message: "array is not u64" }
+        Value.Tuple { .. } => fail .Decode { message: "tuple is not u64" }
+        Value.Map { .. } => fail .Decode { message: "map is not u64" }
+        Value.Decimal { .. } => fail .Decode { message: "decimal is not u64" }
+        Value.Json { .. } => fail .Decode { message: "json is not u64" }
+    }
+}
+
+pub fn Value.as_str(v: Value) -> str fails { Error } {
+    match v {
+        Value.Str { value } => value.clone()
+        Value.Json { text } => text.clone()
+        Value.Decimal { unscaled, .. } => unscaled.clone()
+        Value.Null => fail .Decode { message: "null is not str" }
+        Value.Bool { .. } => fail .Decode { message: "bool is not str" }
+        Value.UInt { .. } => fail .Decode { message: "uint is not str" }
+        Value.Int { .. } => fail .Decode { message: "int is not str" }
+        Value.Float { .. } => fail .Decode { message: "float is not str" }
+        Value.Bytes { value } => std.text.from_utf8(value) catch {
+            std.Malformed { .. } => fail .Decode { message: "bytes are not utf8" }
+        }
+        Value.Array { .. } => fail .Decode { message: "array is not str" }
+        Value.Tuple { .. } => fail .Decode { message: "tuple is not str" }
+        Value.Map { .. } => fail .Decode { message: "map is not str" }
+    }
+}
+
+pub fn Value.as_array(v: Value) -> Vec<Value> fails { Error } {
+    match v {
+        Value.Array { values } => values.clone()
+        Value.Null => fail .Decode { message: "null is not array" }
+        Value.Bool { .. } => fail .Decode { message: "bool is not array" }
+        Value.UInt { .. } => fail .Decode { message: "uint is not array" }
+        Value.Int { .. } => fail .Decode { message: "int is not array" }
+        Value.Float { .. } => fail .Decode { message: "float is not array" }
+        Value.Str { .. } => fail .Decode { message: "string is not array" }
+        Value.Bytes { .. } => fail .Decode { message: "bytes are not array" }
+        Value.Tuple { .. } => fail .Decode { message: "tuple is not array" }
+        Value.Map { .. } => fail .Decode { message: "map is not array" }
+        Value.Decimal { .. } => fail .Decode { message: "decimal is not array" }
+        Value.Json { .. } => fail .Decode { message: "json is not array" }
+    }
+}

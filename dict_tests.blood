@@ -1,0 +1,159 @@
+namespace clickhouse_blood
+
+priv fn dict_encode(type_name: str, values: Vec<Value>) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_low_cardinality(mut out, type_name, values, CLIENT_REVISION)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Checks the whole encoding for a dictionary small enough for one-byte keys.
+priv fn dict_encodes_to(type_name: str, values: Vec<Value>, entries: u64, body: Vec<u8>, keys: Vec<u8>) -> bool fails { Error } {
+    let expect = std.bytes.Bytes.new()
+    expect.push_u64_le(0x600)
+    expect.push_u64_le(entries)
+    expect.push_bytes(body.view_of())
+    expect.push_u64_le(keys.len())
+    expect.push_bytes(keys.view_of())
+    let want = std.bytes.Bytes.into_vec(move expect)
+    let got = dict_encode(type_name, values)?
+    values_equal(Value.Bytes { value: got }, Value.Bytes { value: want })
+}
+
+priv fn dict_rejects(type_name: str, values: Vec<Value>) -> bool {
+    let result = try dict_encode(type_name, values)
+    result.is_err()
+}
+
+test "dict keeps first seen order and merges str with bytes" {
+    assert dict_encodes_to(
+        "LowCardinality(String)",
+        [
+            .Str { value: "b" }, .Bytes { value: [255, 0] }, .Bytes { value: [98] },
+            .Str { value: "" }, .Bytes { value: [] }, .Str { value: "a" }, .Bytes { value: [255, 0] }
+        ],
+        4,
+        [0, 1, 98, 2, 255, 0, 1, 97],
+        [1, 2, 1, 0, 0, 3, 2]
+    )?
+}
+
+test "dict reserves null and default entries" {
+    assert dict_encodes_to(
+        "LowCardinality(Nullable(String))",
+        [.Null, .Str { value: "" }, .Bytes { value: [255] }, .Null, .Bytes { value: [255] }],
+        3,
+        [0, 0, 1, 255],
+        [0, 1, 2, 0, 2]
+    )?
+    assert dict_encodes_to(
+        "LowCardinality(Nullable(UInt8))",
+        [.UInt { value: 7 }, .Null, .UInt { value: 0 }, .UInt { value: 7 }],
+        3,
+        [0, 0, 7],
+        [2, 0, 1, 2]
+    )?
+}
+
+test "dict handles scalar types" {
+    assert dict_encodes_to("LowCardinality(Bool)", [.Bool { value: true }, .UInt { value: 1 }, .Bool { value: false }], 2, [0, 1], [1, 1, 0])?
+    assert dict_encodes_to("LowCardinality(Int16)", [.Int { value: -1 }, .Int { value: 0 }, .Int { value: -1 }], 2, [0, 0, 255, 255], [1, 0, 1])?
+    assert dict_encodes_to("LowCardinality(Date)", [.UInt { value: 258 }, .UInt { value: 258 }], 2, [0, 0, 2, 1], [1, 1])?
+    assert dict_encodes_to("LowCardinality(Float32)", [.Float { value: 1.5 }, .Float { value: 0.0 }, .Float { value: 1.5 }], 2, [0, 0, 0, 0, 0, 0, 192, 63], [1, 0, 1])?
+    assert dict_encodes_to("LowCardinality(FixedString(2))", [.Bytes { value: [255, 1] }, .Bytes { value: [0, 0] }, .Bytes { value: [255, 1] }], 2, [0, 0, 255, 1], [1, 0, 1])?
+    let id: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    assert dict_encodes_to(
+        "LowCardinality(UUID)",
+        [.Bytes { value: id.clone() }, .Bytes { value: id.clone() }],
+        2,
+        [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8
+        ],
+        [1, 1]
+    )?
+}
+
+test "dict keeps strict validation" {
+    assert dict_rejects("LowCardinality(UInt8)", [.Int { value: 0 }])
+    assert dict_rejects("LowCardinality(UInt8)", [.UInt { value: 1 }, .UInt { value: 257 }])
+    assert dict_rejects("LowCardinality(UInt8)", [.Null])
+    assert dict_rejects("LowCardinality(String)", [.Str { value: "a" }, .Json { text: "a" }])
+    assert dict_rejects("LowCardinality(String)", [.Null])
+    assert dict_rejects("LowCardinality(FixedString(1))", [.Str { value: "a" }])
+    assert dict_rejects("LowCardinality(FixedString(2))", [.Bytes { value: [0] }])
+    assert dict_rejects("LowCardinality(Int128)", [])
+    let unsupported = try dict_encode("LowCardinality(Int128)", [.UInt { value: 0 }])
+    match unsupported {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message() == "unsupported column type Int128"
+    }
+}
+
+test "dict key width grows after 256 and 65536 entries" {
+    // Values 0..n give n entries, since 0 is the default.
+    let sizes: Vec<u64> = [256, 257, 65536, 65537]
+    let codes: Vec<u8> = [0, 1, 1, 2]
+    let widths: Vec<u64> = [1, 2, 2, 4]
+    loop (s: u64 = 0) {
+        if s >= sizes.len() {
+            break
+        }
+        let n = sizes[s]
+        let values: Vec<Value> = []
+        loop (i: u64 = 0) {
+            if i >= n {
+                break
+            }
+            values.push(.UInt { value: i })
+            continue(i + 1)
+        }
+        let got = dict_encode("LowCardinality(UInt32)", values)?
+        assert got[0] == codes[s]
+        assert got[1] == 6
+        assert got.len() == 24 + n * 4 + n * widths[s]
+        // The last key is n - 1, little endian.
+        let last = got.len() - widths[s]
+        for i in 0..widths[s] {
+            assert got[last + i] == (((n - 1) >> (8 * i)) & 0xff).to_u8()
+        }
+        continue(s + 1)
+    }
+}
+
+test "dict repeated long strings do not allocate a key per row" {
+    let label = "a sufficiently long dictionary label for heap storage"
+    let items: Vec<Value> = []
+    for i in 0..4096u64 {
+        if i % 2 == 0 {
+            items.push(.Str { value: label.clone() })
+        } else {
+            items.push(.Bytes { value: std.bytes.of_str(label) })
+        }
+    }
+    let before = std.perf.heap_allocs()
+    let data = dict_encode("LowCardinality(String)", items)?
+    let allocs = std.perf.heap_allocs() - before
+    assert allocs < 128
+    assert data.len() == 24 + 2 + label.len() + items.len()
+    for i in data.len() - items.len()..data.len() {
+        assert data[i] == 1
+    }
+}
+
+test "dict preserves decimal scale and the sign bit of floating zero" {
+    assert dict_encodes_to(
+        "LowCardinality(Decimal(9, 2))",
+        [.Decimal { unscaled: "1", scale: 2 }, .Decimal { unscaled: "01", scale: 2 }],
+        2,
+        [0, 0, 0, 0, 1, 0, 0, 0],
+        [1, 1]
+    )?
+    assert dict_rejects("LowCardinality(Decimal(9, 2))", [.Decimal { unscaled: "0", scale: 1 }])
+    assert dict_encodes_to(
+        "LowCardinality(Float32)",
+        [.Float { value: 0.0 }, .Float { value: -0.0 }],
+        2,
+        [0, 0, 0, 0, 0, 0, 0, 128],
+        [0, 1]
+    )?
+}

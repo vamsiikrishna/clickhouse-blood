@@ -1,0 +1,112 @@
+namespace clickhouse_blood
+
+priv fn reject_param_name(name: str) fails { Error } {
+    if name.len() == 0 {
+        fail .Protocol { message: "query parameter name is empty" }
+    }
+    reject_crlf(name)?
+    if name.contains("&") || name.contains("=") || name.contains("?") {
+        fail .Protocol { message: "query parameter name contains reserved characters" }
+    }
+}
+
+priv fn escape_param_text(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = value
+    for b in bytes {
+        if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 9 {
+            out.push_byte(92)
+            out.push_byte(116)
+        } else if b == 10 {
+            out.push_byte(92)
+            out.push_byte(110)
+        } else if b == 13 {
+            out.push_byte(92)
+            out.push_byte(114)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn quote_native_text(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(39)
+    let bytes: [u8] = value
+    for b in bytes {
+        if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 39 {
+            out.push_str("\\x27")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn native_param_value(value: ParamValue) -> str {
+    match value {
+        ParamValue.Literal { text } => quote_native_text(escape_param_text(text))
+        ParamValue.Text { text } => quote_native_text(escape_param_text(text))
+        ParamValue.Null => quote_native_text("\\N")
+    }
+}
+
+pub fn validate_query_params(params: Vec<QueryParam>) fails { Error } {
+    if params.len() > 65536 {
+        fail .Protocol { message: "too many query parameters" }
+    }
+    for p in params {
+        reject_param_name(p.name)?
+    }
+}
+
+pub fn http_param_value(value: ParamValue) -> str {
+    match value {
+        ParamValue.Literal { text } => escape_param_text(text)
+        ParamValue.Text { text } => escape_param_text(text)
+        ParamValue.Null => "\\N"
+    }
+}
+
+pub fn write_query_params(mut out: std.bytes.Bytes, params: Vec<QueryParam>, revision: u64) fails { Error } {
+    if revision < 54459 {
+        if params.len() > 0 {
+            fail .Unsupported { message: "native query parameters need protocol revision 54459" }
+        }
+        return
+    }
+    if params.len() > 65536 {
+        fail .Protocol { message: "too many query parameters" }
+    }
+    for p in params {
+        reject_param_name(p.name)?
+        write_string(mut out, p.name)
+        write_varuint(mut out, 2)
+        write_string(mut out, native_param_value(p.value))
+    }
+    write_string(mut out, "")
+}
+
+pub fn http_param_query(params: Vec<QueryParam>) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for p in params {
+        reject_param_name(p.name)?
+        out.push_str("&param_")
+        out.push_str(url_encode(p.name))
+        out.push_byte(61)
+        out.push_str(url_encode(http_param_value(p.value)))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

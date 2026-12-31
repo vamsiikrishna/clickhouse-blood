@@ -1,0 +1,142 @@
+namespace clickhouse_blood
+
+pub const METHOD_NONE: u8 = 0x02
+pub const METHOD_LZ4: u8 = 0x82
+pub const METHOD_ZSTD: u8 = 0x90
+
+pub fn compress_frame(method: u8, plain: [u8]) -> Vec<u8> fails { Error } {
+    if plain.len() > std.u32.MAX.to_u64() {
+        fail .Decode { message: "input exceeds ClickHouse frame size" }
+    }
+    let body = if method == METHOD_NONE {
+        plain.to_vec()
+    } else if method == METHOD_LZ4 {
+        lz4.compress_block(plain) catch {
+            _ => fail .Decode { message: "lz4 compress failed" }
+        }
+    } else if method == METHOD_ZSTD {
+        std.compress.zstd.compress(plain)
+    } else {
+        fail .Unsupported { message: "unsupported compression method" }
+    }
+    let compressed_size = 9 + body.len()
+    if compressed_size > std.u32.MAX.to_u64() {
+        fail .Decode { message: "compressed data exceeds ClickHouse frame size" }
+    }
+    let out = std.bytes.Bytes.with_capacity(16 + compressed_size)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_byte(method)
+    out.push_u32_le(compressed_size.to_u32())
+    out.push_u32_le(plain.len().to_u32())
+    out.push_bytes(body.view_of())
+    let hashed = city_hash128_bytes(out.view_of()[16..out.len()])
+    out.copy_from_slice(0, hashed.view_of(), 0, 16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// The size includes the nine-byte codec header but excludes the checksum.
+priv fn compressed_frame_len(frame: [u8]) -> u64 fails { Error } {
+    if frame.len() < 25 {
+        fail .Decode { message: "compressed frame too short" }
+    }
+    let size = u32_le_at(frame, 17).to_u64()
+    if size < 9 || size - 9 > MAX_STRING {
+        fail .Decode { message: "bad compressed size" }
+    }
+    size + 16
+}
+
+pub fn decompress_frame(frame: [u8]) -> Vec<u8> fails { Error } {
+    if compressed_frame_len(frame)? != frame.len() {
+        fail .Decode { message: "compressed frame size mismatch" }
+    }
+    let checksum = frame[0..16]
+    let payload = frame[16..frame.len()]
+    let got = city_hash128_bytes(payload)
+    loop (i: u64 = 0) {
+        if i == 16 {
+            break
+        }
+        if got[i] != checksum[i] {
+            fail .Decode { message: "compressed frame checksum mismatch" }
+        }
+        continue(i + 1)
+    }
+    let method = frame[16]
+    let expected = u32_le_at(frame, 21).to_u64()
+    let body = frame[25..frame.len()]
+    let plain = if method == METHOD_NONE {
+        body.to_vec()
+    } else if method == METHOD_LZ4 {
+        lz4.decompress_block(body, expected) catch {
+            _ => fail .Decode { message: "lz4 decompress failed" }
+        }
+    } else if method == METHOD_ZSTD {
+        std.compress.zstd.decompress(body, expected) catch {
+            _ => fail .Decode { message: "zstd decompress failed" }
+        }
+    } else {
+        fail .Unsupported { message: "unsupported compression method $method" }
+    }
+    // Both codecs take a maximum, so also check for a short decode.
+    if plain.len() != expected {
+        fail .Decode { message: "uncompressed frame size mismatch" }
+    }
+    plain
+}
+
+pub fn decompress_stream(bytes: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    loop (pos: u64 = 0) {
+        if pos == bytes.len() {
+            break std.bytes.Bytes.into_vec(move out)
+        }
+        let frame_len = compressed_frame_len(bytes[pos..bytes.len()])?
+        if pos + frame_len > bytes.len() {
+            fail .Decode { message: "truncated compressed frame" }
+        }
+        let plain = decompress_frame(bytes[pos..pos + frame_len])?
+        out.push_bytes(plain.view_of())
+        continue(pos + frame_len)
+    }
+}
+
+test "none frame round trip" {
+    let plain = std.bytes.of_str("hello native")
+    let frame = compress_frame(METHOD_NONE, plain.view_of())?
+    let got = decompress_frame(frame.view_of())?
+    assert std.text.from_utf8_lossy(got.view_of()) == "hello native"
+}
+
+test "lz4 frame round trip" {
+    let plain = std.bytes.of_str("hello native lz4 payload")
+    let frame = compress_frame(METHOD_LZ4, plain.view_of())?
+    let got = decompress_frame(frame.view_of())?
+    assert std.text.from_utf8_lossy(got.view_of()) == "hello native lz4 payload"
+}
+
+test "zstd frame round trip" {
+    let plain = std.bytes.of_str("hello native zstd payload")
+    let frame = compress_frame(METHOD_ZSTD, plain.view_of())?
+    let got = decompress_frame(frame.view_of())?
+    assert std.text.from_utf8_lossy(got.view_of()) == "hello native zstd payload"
+}
+
+test "decompress captured clickhouse zstd frame" {
+    let frame: Vec<u8> = [
+        18, 16, 135, 35, 163, 174, 33, 122, 145, 5, 25, 240, 89, 108, 38, 62,
+        144, 29, 0, 0, 0, 11, 0, 0, 0, 40, 181, 47, 253, 32, 11, 89, 0, 0,
+        1, 1, 1, 49, 5, 85, 73, 110, 116, 56, 1
+    ]
+    let got = decompress_frame(frame.view_of())?
+    let expect: Vec<u8> = [1, 1, 1, 49, 5, 85, 73, 110, 116, 56, 1]
+    assert got.len() == expect.len()
+    loop (i: u64 = 0) {
+        if i == got.len() {
+            break
+        }
+        assert got[i] == expect[i]
+        continue(i + 1)
+    }
+}

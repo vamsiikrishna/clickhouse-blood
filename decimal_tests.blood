@@ -1,0 +1,109 @@
+namespace clickhouse_blood
+
+priv fn nines(count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= count {
+            break
+        }
+        out.push_byte(57)
+        continue(i + 1)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Failure message, or "" when the value was accepted.
+priv fn decimal_rejection(type_name: str, unscaled: str, scale: u64) -> str {
+    let result = try checked_decimal_bytes(type_name, unscaled, scale)
+    match result {
+        .Ok(_) => ""
+        .Err(e) => e.message()
+    }
+}
+
+test "decimal encodes exact little endian bytes" {
+    let pos = checked_decimal_bytes("Decimal(9, 2)", "125", 2)?
+    assert pos.len() == 4
+    assert pos[0] == 125
+    assert pos[1] == 0
+    assert pos[2] == 0
+    assert pos[3] == 0
+    let neg = checked_decimal_bytes("Decimal(9, 2)", "-999999999", 2)?
+    assert neg.len() == 4
+    assert neg[0] == 1
+    assert neg[1] == 54
+    assert neg[2] == 101
+    assert neg[3] == 196
+}
+
+test "decimal precision limits are exact at every width" {
+    let precisions: Vec<u64> = [1, 9, 10, 18, 19, 38, 39, 76, 77, 153]
+    let widths: Vec<u64> = [4, 4, 8, 8, 16, 16, 32, 32, 64, 64]
+    loop (i: u64 = 0) {
+        if i >= precisions.len() {
+            break
+        }
+        let p = precisions[i]
+        let type_name = "Decimal($p, 0)"
+        let max = nines(p)
+        let min = "-$max"
+        let high = checked_decimal_bytes(type_name, max, 0)?
+        assert high.len() == widths[i]
+        assert signed_le_to_decimal(high) == max
+        let low = checked_decimal_bytes(type_name, min, 0)?
+        assert low.len() == widths[i]
+        assert signed_le_to_decimal(low) == min
+        let over = nines(p + 1)
+        assert decimal_rejection(type_name, over, 0) != ""
+        assert decimal_rejection(type_name, "-$over", 0) != ""
+        continue(i + 1)
+    }
+}
+
+test "decimal leading zeros do not count toward precision" {
+    let padded = checked_decimal_bytes("Decimal(3, 1)", "0000000000000999", 1)?
+    assert signed_le_to_decimal(padded) == "999"
+    let negative = checked_decimal_bytes("Decimal(3, 1)", "-000999", 1)?
+    assert signed_le_to_decimal(negative) == "-999"
+    let zeros = checked_decimal_bytes("Decimal(3, 1)", "-00000", 1)?
+    assert signed_le_to_decimal(zeros) == "0"
+    assert decimal_rejection("Decimal(3, 1)", "0001000", 1).contains("exceeds precision")
+    assert decimal_rejection("Decimal(3, 1)", "-0001000", 1).contains("exceeds precision")
+}
+
+test "decimal rejects scale mismatch" {
+    assert decimal_rejection("Decimal(9, 2)", "125", 1).contains("does not match")
+    assert decimal_rejection("Decimal(9, 2)", "125", 3).contains("does not match")
+    assert decimal_rejection("Decimal(9, 2)", "0", 0).contains("does not match")
+}
+
+test "decimal rejects invalid precision and scale" {
+    assert decimal_rejection("Decimal(0, 0)", "0", 0).contains("unsupported Decimal precision")
+    assert decimal_rejection("Decimal(154, 0)", "0", 0).contains("unsupported Decimal precision")
+    assert decimal_rejection("Decimal(9, 10)", "0", 10).contains("exceeds precision")
+    assert decimal_rejection("Decimal(9)", "0", 0).contains("bad Decimal type")
+    assert decimal_rejection("Decimal(9, 2, 1)", "0", 2).contains("bad Decimal type")
+    assert decimal_rejection("Decimal(x, 2)", "0", 2).contains("bad Decimal precision")
+    assert decimal_rejection("Decimal(9, -1)", "0", 0).contains("bad Decimal scale")
+    assert decimal_rejection("DateTime64(3, 2)", "0", 2).contains("not a Decimal type")
+    let full = checked_decimal_bytes("Decimal(9, 9)", "123456789", 9)?
+    assert signed_le_to_decimal(full) == "123456789"
+}
+
+test "decimal rejects malformed unscaled text" {
+    let bad: Vec<str> = ["", "-", "+1", "1.25", " 1", "1 ", "--1", "12a"]
+    for text in bad {
+        assert decimal_rejection("Decimal(9, 2)", text, 2) != ""
+    }
+}
+
+test "scalar writer validates decimals" {
+    let out = std.bytes.Bytes.new()
+    write_value_scalar(mut out, "Decimal(9, 2)", .Decimal { unscaled: "125", scale: 2 })?
+    assert out.len() == 4
+    let mismatch = try write_value_scalar(mut out, "Decimal(9, 2)", .Decimal { unscaled: "125", scale: 3 })
+    assert mismatch.is_err()
+    let too_big = try write_value_scalar(mut out, "Decimal(9, 2)", .Decimal { unscaled: "1000000000", scale: 2 })
+    assert too_big.is_err()
+    assert out.len() == 4
+}

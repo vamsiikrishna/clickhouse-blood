@@ -1,0 +1,66 @@
+namespace clickhouse_blood
+
+// Time the codec alone. Use the same inputs across versions and check the
+// output outside the measured interval. Wall-clock timings are informational.
+@tag("bench")
+@timeout(ms: 60000)
+test "codec benchmark" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let sizes: Vec<u64> = [2000, 4000]
+        for n in sizes {
+            let pairs = std.bytes.Bytes.new()
+            let labels: Vec<Value> = []
+            for i in 0..n {
+                pairs.push_u64_le(i)
+                labels.push(.Str { value: "label-$i" })
+            }
+            for i in 0..n {
+                pairs.push_u64_le(n - i)
+            }
+            load_memory(mut client, pairs.view_of())
+            let start = std.perf.now_ns()
+            let values = read_column_values(mut client, "Tuple(UInt64, UInt64)", n, CLIENT_REVISION)?
+            let elapsed = std.perf.now_ns() - start
+            assert values.len() == n
+            assert remaining(client) == 0
+            for i in 0..n {
+                match values[i] {
+                    .Tuple { values: parts } => {
+                        assert parts[0].as_u64()? == i
+                        assert parts[1].as_u64()? == n - i
+                    }
+                    _ => assert false
+                }
+            }
+            std.sys.Stdio.eprintln("tuple rows=$n ns=$elapsed")
+
+            let out = std.bytes.Bytes.new()
+            let encode_start = std.perf.now_ns()
+            write_low_cardinality(mut out, "LowCardinality(String)", labels, CLIENT_REVISION)?
+            let encode_ns = std.perf.now_ns() - encode_start
+            load_memory(mut client, out.view_of())
+            let decoded = read_column_values(mut client, "LowCardinality(String)", n, CLIENT_REVISION)?
+            assert values_equal_list(decoded, labels)
+            assert remaining(client) == 0
+            std.sys.Stdio.eprintln("dictionary rows=$n ns=$encode_ns")
+        }
+
+        let ints = std.bytes.Bytes.new()
+        for i in 0..100_000u64 {
+            ints.push_u64_le(i)
+        }
+        load_memory(mut client, ints.view_of())
+        let before = std.perf.heap_allocs()
+        let started = std.perf.now_ns()
+        let sum: u64 = 0
+        for _ in 0..100_000u64 {
+            sum += read_u64_le(mut client)?
+        }
+        let elapsed = std.perf.now_ns() - started
+        let allocs = std.perf.heap_allocs() - before
+        assert sum == 4_999_950_000
+        std.sys.Stdio.eprintln("uint64 rows=100000 ns=$elapsed allocations=$allocs")
+    }
+}

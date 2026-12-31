@@ -1,0 +1,470 @@
+namespace clickhouse_blood
+
+priv const CLIENT_HELLO: u64 = 0
+priv const CLIENT_QUERY: u64 = 1
+priv const CLIENT_DATA: u64 = 2
+priv const CLIENT_PING: u64 = 4
+
+priv const SERVER_HELLO: u64 = 0
+priv const SERVER_DATA: u64 = 1
+priv const SERVER_EXCEPTION: u64 = 2
+priv const SERVER_PROGRESS: u64 = 3
+priv const SERVER_PONG: u64 = 4
+priv const SERVER_ENDOFSTREAM: u64 = 5
+priv const SERVER_PROFILEINFO: u64 = 6
+priv const SERVER_TOTALS: u64 = 7
+priv const SERVER_EXTREMES: u64 = 8
+priv const SERVER_LOG: u64 = 10
+priv const SERVER_TABLECOLUMNS: u64 = 11
+priv const SERVER_PROFILEEVENTS: u64 = 14
+priv const SERVER_TIMEZONE: u64 = 17
+
+priv fn write_client_info(mut out: std.bytes.Bytes, opts: Options, query_id: str, revision: u64) needs { std.sys.Clock } {
+    write_u8(mut out, 1)
+    write_string(mut out, opts.user)
+    write_string(mut out, query_id)
+    write_string(mut out, "0.0.0.0:0")
+    if revision >= 54449 {
+        let now = std.sys.Clock.wall()
+        write_i64_le(mut out, now.ns / 1000)
+    }
+    write_u8(mut out, 1)
+    write_string(mut out, "")
+    write_string(mut out, "localhost")
+    write_string(mut out, CLIENT_NAME)
+    write_varuint(mut out, CLIENT_VERSION_MAJOR)
+    write_varuint(mut out, CLIENT_VERSION_MINOR)
+    write_varuint(mut out, CLIENT_REVISION)
+    if revision >= 54060 {
+        write_string(mut out, "")
+    }
+    if revision >= 54448 {
+        write_varuint(mut out, 0)
+    }
+    if revision >= 54401 {
+        write_varuint(mut out, CLIENT_VERSION_PATCH)
+    }
+    if revision >= 54442 {
+        write_u8(mut out, 0)
+    }
+    if revision >= 54453 {
+        write_varuint(mut out, 0)
+        write_varuint(mut out, 0)
+        write_varuint(mut out, 0)
+    }
+    if revision >= 54475 {
+        write_varuint(mut out, 0)
+        write_varuint(mut out, 0)
+    }
+    if revision >= 54476 {
+        write_u8(mut out, 0)
+    }
+    if revision >= 54485 {
+        write_string(mut out, "")
+    }
+    if revision >= 54486 {
+        write_u8(mut out, 0)
+    }
+    if revision >= 54488 {
+        write_u8(mut out, 0)
+    }
+    if revision >= 54499 {
+        write_string(mut out, "")
+        write_string(mut out, "")
+    }
+}
+
+priv fn write_query_prefix_tail(mut out: std.bytes.Bytes, revision: u64) {
+    write_varuint(mut out, 0)
+    if revision >= 54472 {
+        let roles: Vec<u8> = [0]
+        write_bytes_string(mut out, roles.view_of())
+    }
+    if revision >= 54441 {
+        write_string(mut out, "")
+    }
+}
+
+priv fn write_setting(mut out: std.bytes.Bytes, name: str, value: str) {
+    write_string(mut out, name)
+    write_varuint(mut out, 0)
+    write_string(mut out, value)
+}
+
+priv fn write_query_settings(mut out: std.bytes.Bytes, opts: Options) {
+    write_setting(mut out, "output_format_native_write_json_as_string", "1")
+    for s in opts.settings {
+        write_setting(mut out, s.name, s.value)
+    }
+}
+
+pub fn native_handshake(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_varuint(mut out, CLIENT_HELLO)
+    write_string(mut out, CLIENT_NAME)
+    write_varuint(mut out, CLIENT_VERSION_MAJOR)
+    write_varuint(mut out, CLIENT_VERSION_MINOR)
+    write_varuint(mut out, CLIENT_REVISION)
+    write_string(mut out, c.options.database)
+    write_string(mut out, c.options.user)
+    write_string(mut out, c.options.password)
+    write_all(mut c, out.view_of())?
+    let packet = read_varuint(mut c)?
+    if packet == SERVER_EXCEPTION {
+        fail read_exception(mut c)?
+    }
+    if packet != SERVER_HELLO {
+        fail .Protocol { message: "expected ServerHello, got packet $packet" }
+    }
+    c.server_name = read_string_limited(mut c, MAX_HELLO_STRING)?
+    let _maj = read_varuint(mut c)?
+    let _min = read_varuint(mut c)?
+    let server_rev = read_varuint(mut c)?
+    let negotiated = if server_rev < CLIENT_REVISION { server_rev } else { CLIENT_REVISION }
+    c.revision = negotiated
+    if negotiated >= 54471 {
+        let _parallel = read_varuint(mut c)?
+    }
+    if negotiated >= 54058 {
+        c.timezone = read_string_limited(mut c, MAX_HELLO_STRING)?
+    }
+    if negotiated >= 54372 {
+        c.server_display = read_string_limited(mut c, MAX_HELLO_STRING)?
+    }
+    if negotiated >= 54401 {
+        let _patch = read_varuint(mut c)?
+    }
+    let send_pref = if negotiated >= 54470 {
+        read_string_limited(mut c, MAX_HELLO_STRING)?
+    } else {
+        "notchunked"
+    }
+    let recv_pref = if negotiated >= 54470 {
+        read_string_limited(mut c, MAX_HELLO_STRING)?
+    } else {
+        "notchunked"
+    }
+    if negotiated >= 54461 {
+        let rules = read_varuint(mut c)?
+        if rules > 256 {
+            fail .Protocol { message: "too many password complexity rules" }
+        }
+        loop (i: u64 = 0) {
+            if i >= rules {
+                break
+            }
+            let _p = read_string_limited(mut c, 4096)?
+            let _m = read_string_limited(mut c, 4096)?
+            continue(i + 1)
+        }
+    }
+    if negotiated >= 54462 {
+        let _nonce = read_exact(mut c, 8)?
+    }
+    if negotiated >= 54474 {
+        loop {
+            let key = read_string_limited(mut c, MAX_HELLO_STRING)?
+            if key.len() == 0 {
+                break
+            }
+            let _flags = read_varuint(mut c)?
+            let _value = read_string_limited(mut c, MAX_HELLO_STRING)?
+        }
+    }
+    if negotiated >= 54477 {
+        let _plan = read_varuint(mut c)?
+    }
+    if negotiated >= 54479 {
+        let _cluster = read_varuint(mut c)?
+    }
+    if negotiated >= 54502 {
+        let _plan_min = read_varuint(mut c)?
+        let _plan_formats = read_varuint(mut c)?
+    }
+    if negotiated >= 54458 {
+        let add = std.bytes.Bytes.new()
+        write_string(mut add, "")
+        let send_mode = chunk_mode(recv_pref, true)
+        let recv_mode = chunk_mode(send_pref, true)
+        if negotiated >= 54470 {
+            write_string(mut add, send_mode)
+            write_string(mut add, recv_mode)
+        }
+        if negotiated >= 54471 {
+            write_varuint(mut add, 8)
+        }
+        if negotiated >= 54502 {
+            write_varuint(mut add, 0)
+            write_varuint(mut add, 0)
+            write_varuint(mut add, 0)
+        }
+        write_all(mut c, add.view_of())?
+        if negotiated >= 54470 {
+            enable_chunking(mut c, send_mode == "chunked", recv_mode == "chunked")
+        }
+    }
+}
+
+priv fn chunk_mode(server_pref: str, want_chunked: bool) -> str {
+    if server_pref.starts_with("chunked") && !server_pref.contains("optional") {
+        return "chunked"
+    }
+    if server_pref.starts_with("notchunked") && !server_pref.contains("optional") {
+        return "notchunked"
+    }
+    if want_chunked { "chunked" } else { "notchunked" }
+}
+
+priv fn read_exception(mut c: Client) -> Error needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let code = read_i32_le(mut c)?
+    let name = read_string(mut c)?
+    let message = read_string(mut c)?
+    let _stack = read_string(mut c)?
+    let _nested = read_u8(mut c)?
+    if code == 516 || code == 193 || code == 192 {
+        .Auth { message: message }
+    } else {
+        .Server { code: code, name: name, message: message }
+    }
+}
+
+pub fn native_ping(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    require_usable(c)?
+    start_health_deadline(mut c)
+    let result = try native_ping_exchange(mut c)
+    finish_operation(mut c, move result)?
+}
+
+priv fn native_ping_exchange(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_varuint(mut out, CLIENT_PING)
+    write_all(mut c, out.view_of())?
+    let packet = read_varuint(mut c)?
+    if packet == SERVER_PONG {
+        return
+    }
+    if packet == SERVER_EXCEPTION {
+        fail read_exception(mut c)?
+    }
+    fail .Protocol { message: "expected Pong, got packet $packet" }
+}
+
+priv fn read_progress(mut c: Client, mut progress: Progress, revision: u64) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    progress.rows += read_varuint(mut c)?
+    progress.bytes += read_varuint(mut c)?
+    progress.total_rows += read_varuint(mut c)?
+    if revision >= 54463 {
+        progress.total_bytes += read_varuint(mut c)?
+    }
+    if revision >= 54420 {
+        progress.wrote_rows += read_varuint(mut c)?
+        progress.wrote_bytes += read_varuint(mut c)?
+    }
+    if revision >= 54460 {
+        progress.elapsed_ns += read_varuint(mut c)?
+    }
+}
+
+priv fn read_profile_info(mut c: Client, revision: u64) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let _rows = read_varuint(mut c)?
+    let _blocks = read_varuint(mut c)?
+    let _bytes = read_varuint(mut c)?
+    let _applied_limit = read_u8(mut c)?
+    let _rows_before_limit = read_varuint(mut c)?
+    let _obsolete = read_u8(mut c)?
+    if revision >= 54469 {
+        let _applied_agg = read_u8(mut c)?
+        let _rows_before_agg = read_varuint(mut c)?
+    }
+}
+
+priv fn skip_table_columns(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    // TableColumns uses the same compression gate as Log and ProfileEvents.
+    let compressed = c.options.compression && c.revision >= 54481
+    if compressed {
+        begin_compress_in(mut c)
+    }
+    let _ext = read_string(mut c)?
+    let _desc = read_string(mut c)?
+    if compressed {
+        end_compress_in(mut c)?
+    }
+}
+
+priv fn start_native_query(mut c: Client, sql: str, params: Vec<QueryParam>) needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error } {
+    note_pool_query(mut c, sql)
+    let query_id = random_uuid()?
+    let out = std.bytes.Bytes.new()
+    write_varuint(mut out, CLIENT_QUERY)
+    write_string(mut out, query_id)
+    if c.revision >= 54032 {
+        write_client_info(mut out, c.options, query_id, c.revision)
+    }
+    write_query_settings(mut out, c.options)
+    write_query_prefix_tail(mut out, c.revision)
+    write_varuint(mut out, 2)
+    write_varuint(mut out, if c.options.compression { 1 } else { 0 })
+    write_string(mut out, sql)
+    write_query_params(mut out, params, c.revision)?
+    // A high-level operation already has a deadline. Do not restart its budget.
+    if c.deadline_ns == 0 {
+        start_deadline(mut c)
+    }
+    write_all(mut c, out.view_of())?
+
+    let marker = std.bytes.Bytes.new()
+    write_varuint(mut marker, CLIENT_DATA)
+    write_string(mut marker, "")
+    if c.options.compression {
+        let block_bytes = std.bytes.Bytes.new()
+        write_empty_block(mut block_bytes, c.revision)
+        let frame = compress_frame(METHOD_LZ4, block_bytes.view_of())?
+        marker.push_bytes(frame.view_of())
+    } else {
+        write_empty_block(mut marker, c.revision)
+    }
+    write_all(mut c, marker.view_of())?
+}
+
+// A DATA packet may describe the schema with zero rows. Keep these blocks
+// for buffered queries. Streaming callers only visit blocks with rows.
+priv fn next_native_block(mut c: Client, mut progress: Progress) -> Option<Block> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    loop {
+        check_deadline(c)?
+        let packet = read_varuint(mut c)?
+        if packet == SERVER_DATA || packet == SERVER_TOTALS || packet == SERVER_EXTREMES {
+            let _table = read_string(mut c)?
+            if c.options.compression {
+                begin_compress_in(mut c)
+            }
+            let block = read_block(mut c, c.revision)?
+            if c.options.compression {
+                end_compress_in(mut c)?
+            }
+            if packet == SERVER_DATA && block.columns.len() > 0 {
+                return .Some(block)
+            }
+        } else if packet == SERVER_PROGRESS {
+            read_progress(mut c, mut progress, c.revision)?
+        } else if packet == SERVER_PROFILEINFO {
+            read_profile_info(mut c, c.revision)?
+        } else if packet == SERVER_LOG || packet == SERVER_PROFILEEVENTS {
+            let _table = read_string(mut c)?
+            let compressed_meta = c.options.compression && c.revision >= 54481
+            if compressed_meta {
+                begin_compress_in(mut c)
+            }
+            let _block = read_block(mut c, c.revision)?
+            if compressed_meta {
+                end_compress_in(mut c)?
+            }
+        } else if packet == SERVER_TABLECOLUMNS {
+            skip_table_columns(mut c)?
+        } else if packet == SERVER_TIMEZONE {
+            let _tz = read_string(mut c)?
+        } else if packet == SERVER_ENDOFSTREAM {
+            return .None
+        } else if packet == SERVER_EXCEPTION {
+            fail read_exception(mut c)?
+        } else {
+            fail .Protocol { message: "unexpected packet $packet during query" }
+        }
+    }
+}
+
+pub fn native_query(mut c: Client, sql: str, params: Vec<QueryParam>) -> QueryResult needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error } {
+    start_native_query(mut c, sql, params)?
+    let blocks: Vec<Block> = []
+    let progress = empty_progress()
+    loop {
+        let block = next_native_block(mut c, mut progress)? ?? break
+        blocks.push(block)
+    }
+    clear_deadline(mut c)?
+    QueryResult { blocks: blocks, progress: progress }
+}
+
+pub fn native_insert(mut c: Client, table: str, block: Block) needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error } {
+    if block.columns.len() == 0 {
+        fail .Decode { message: "INSERT requires at least one column" }
+    }
+    let sql = "INSERT INTO $table FORMAT Native"
+    let query_id = random_uuid()?
+    let out = std.bytes.Bytes.new()
+    write_varuint(mut out, CLIENT_QUERY)
+    write_string(mut out, query_id)
+    write_client_info(mut out, c.options, query_id, c.revision)
+    write_query_settings(mut out, c.options)
+    write_query_prefix_tail(mut out, c.revision)
+    write_varuint(mut out, 2)
+    write_varuint(mut out, if c.options.compression { 1 } else { 0 })
+    write_string(mut out, sql)
+    write_query_params(mut out, [], c.revision)?
+    // Validate and encode everything before the server enters INSERT mode.
+    let data = std.bytes.Bytes.new()
+    write_varuint(mut data, CLIENT_DATA)
+    write_string(mut data, "")
+    if c.options.compression {
+        let body = std.bytes.Bytes.new()
+        write_block(mut body, block, c.revision)?
+        let frame = compress_frame(METHOD_LZ4, body.view_of())?
+        data.push_bytes(frame.view_of())
+    } else {
+        write_block(mut data, block, c.revision)?
+    }
+
+    // An empty block ends external tables, then another ends the insert.
+    let marker = std.bytes.Bytes.new()
+    write_varuint(mut marker, CLIENT_DATA)
+    write_string(mut marker, "")
+    if c.options.compression {
+        let empty = std.bytes.Bytes.new()
+        write_empty_block(mut empty, c.revision)
+        let frame = compress_frame(METHOD_LZ4, empty.view_of())?
+        marker.push_bytes(frame.view_of())
+    } else {
+        write_empty_block(mut marker, c.revision)
+    }
+    start_deadline(mut c)
+    let result = try {
+        write_all(mut c, out.view_of())?
+        write_all(mut c, marker.view_of())?
+        write_all(mut c, data.view_of())?
+        write_all(mut c, marker.view_of())?
+        read_insert_response(mut c)?
+    }
+    finish_insert(mut c, move result)?
+}
+
+priv fn read_insert_response(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    loop {
+        let packet = read_varuint(mut c)?
+        if packet == SERVER_ENDOFSTREAM {
+            break
+        } else if packet == SERVER_EXCEPTION {
+            fail read_exception(mut c)?
+        } else if packet == SERVER_PROGRESS {
+            let progress = empty_progress()
+            read_progress(mut c, mut progress, c.revision)?
+        } else if packet == SERVER_PROFILEINFO {
+            read_profile_info(mut c, c.revision)?
+        } else if packet == SERVER_TABLECOLUMNS {
+            skip_table_columns(mut c)?
+        } else if packet == SERVER_TIMEZONE {
+            let _tz = read_string(mut c)?
+        } else if packet == SERVER_DATA || packet == SERVER_PROFILEEVENTS || packet == SERVER_LOG {
+            let _name = read_string(mut c)?
+            let compressed_body = c.options.compression && (packet == SERVER_DATA || c.revision >= 54481)
+            if compressed_body {
+                begin_compress_in(mut c)
+            }
+            let decoded = read_block(mut c, c.revision)?
+            let _ = decoded
+            if compressed_body {
+                end_compress_in(mut c)?
+            }
+        } else {
+            fail .Protocol { message: "unexpected packet $packet during INSERT" }
+        }
+    }
+}

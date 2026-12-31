@@ -1,0 +1,81 @@
+namespace clickhouse_blood
+
+// The uncompressed block exceeds the native 1 MiB chunk size and spans
+// multiple socket reads, TLS records and HTTP compression frames.
+priv fn large_transfer_block() -> Block {
+    let rows: u64 = 20000
+    let ids: Vec<Value> = []
+    let strings: Vec<Value> = []
+    let labels: Vec<Value> = []
+    for i in 0..rows {
+        ids.push(.UInt { value: i })
+        strings.push(.Str { value: "payload-$i-abcdefghijklmnopqrstuvwxyz0123456789-abcdefghijklmnopqrstuvwxyz" })
+        if i % 17 == 0 {
+            labels.push(.Null)
+        } else if i % 19 == 0 {
+            labels.push(.Bytes { value: [255, 0] })
+        } else {
+            labels.push(.Str { value: "label-${i % 400}" })
+        }
+    }
+    Block {
+        rows: rows
+        columns: [
+            Column { name: "id", type_name: "UInt64", values: ids }
+            Column { name: "payload", type_name: "String", values: strings }
+            Column { name: "label", type_name: "LowCardinality(Nullable(String))", values: labels }
+        ]
+    }
+}
+
+priv fn check_large_transfer(opts: Options, input: Block) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let client = connect(opts)?
+    defer client.close()
+    if opts.protocol is .Http {
+        let _ = client.start_session()?
+    }
+    client.exec("CREATE TEMPORARY TABLE ch_transfer (id UInt64, payload String, label LowCardinality(Nullable(String)))")?
+    client.insert("ch_transfer", input)?
+    let row: u64 = 0
+    let sql = "SELECT tuple(id, payload), label FROM ch_transfer ORDER BY id SETTINGS max_threads=1, max_block_size=2048"
+    let _ = client.stream(sql) { block =>
+        for i in 0..block.rows {
+            assert row < input.rows
+            match block.columns[0].values[i] {
+                .Tuple { values } => {
+                    assert values[0].as_u64()? == row
+                    assert values_equal(values[1], input.columns[1].values[row])
+                }
+                _ => fail Error.Decode { message: "expected a tuple" }
+            }
+            assert values_equal(block.columns[1].values[i], input.columns[2].values[row])
+            row += 1
+        }
+        .Continue
+    }?
+    assert row == input.rows
+    client.ping()?
+}
+
+@timeout(ms: 60000)
+test "large transfers preserve tuple and dictionary data on TCP and HTTP" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let input = large_transfer_block()
+        check_large_transfer(Options.local_native(), input)?
+        check_large_transfer(Options.local_http(), input)?
+        check_large_transfer(Options.with_compression(Options.local_native(), true), input)?
+        check_large_transfer(Options.with_compression(Options.local_http(), true), input)?
+    }
+}
+
+@timeout(ms: 60000)
+test "large transfers preserve tuple and dictionary data across chunks and TLS" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let input = large_transfer_block()
+        let chunked = Options.local_native()
+        chunked.port = 19000
+        check_large_transfer(chunked, input)?
+        check_large_transfer(test_tls_options(Options.local_native(), 19440), input)?
+        check_large_transfer(Options.with_compression(test_tls_options(Options.local_http(), 8443), true), input)?
+    }
+}

@@ -1,0 +1,460 @@
+namespace clickhouse_blood
+
+priv fn header_value(headers: str, name: str) -> str {
+    let lines = headers.lines()
+    for line in lines {
+        let lower = std.text.ascii_lower_str(line)
+        let key = std.text.ascii_lower_str(name)
+        if lower.starts_with(key) {
+            let colon = line.find(":") catch {
+                std.NotFound { .. } => continue
+            }
+            return line[colon + 1..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn parse_status(head: str) -> u64 fails { Error } {
+    let lines = head.lines()
+    if lines.len() == 0 {
+        fail .Protocol { message: "empty HTTP response" }
+    }
+    let first = lines.get_cloned(0) ?? fail .Protocol { message: "empty HTTP response" }
+    let parts = first.split(" ")
+    if parts.len() < 2 {
+        fail .Protocol { message: "bad HTTP status line" }
+    }
+    let code = parts.get_cloned(1) ?? fail .Protocol { message: "bad HTTP status line" }
+    std.num.parse_u64(code) catch {
+        std.Malformed { .. } => fail .Protocol { message: "bad HTTP status code" }
+        std.Overflow { .. } => fail .Protocol { message: "HTTP status overflow" }
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> u64 fails { Error } {
+    if buf.len() < 4 {
+        fail .Decode { message: "short HTTP header" }
+    }
+    loop (i: u64 = 0) {
+        if i + 3 >= buf.len() {
+            fail .Decode { message: "HTTP header terminator missing" }
+        }
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return i + 4
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn read_http_head(mut c: Client) -> str needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let limit: u64 = 1_048_576
+    let scan = c.pos
+    loop {
+        let view = c.buf.view_of()
+        if scan < view.len() {
+            let slice = view[scan..view.len()]
+            let found = try find_header_end(slice)
+            if found is .Ok(n) {
+                let end = scan + n
+                if end - c.pos > limit {
+                    fail .Protocol { message: "HTTP headers too large" }
+                }
+                let head_bytes = view[c.pos..end]
+                c.pos = end
+                return std.text.from_utf8_slice(head_bytes) catch {
+                    std.Malformed { .. } => fail .Protocol { message: "HTTP headers are not utf8" }
+                }
+            }
+        }
+        if c.memory_only {
+            fail .Protocol { message: "truncated HTTP headers" }
+        }
+        if remaining(c) >= limit {
+            fail .Protocol { message: "HTTP headers too large" }
+        }
+        // Only the last three bytes can start a terminator split across reads.
+        scan = if remaining(c) > 3 { c.buf.len() - 3 } else { c.pos }
+        recv_some(mut c)?
+    }
+}
+
+/// Reads one CRLF-terminated line of at most `max` bytes, without its CRLF.
+priv fn read_http_line(mut c: Client, max: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        let b = read_http_byte(mut c)?
+        if b == 13 {
+            let lf = read_http_byte(mut c)?
+            if lf != 10 {
+                fail .Protocol { message: "bare CR in chunked framing" }
+            }
+            return line
+        }
+        if b == 10 {
+            fail .Protocol { message: "bare LF in chunked framing" }
+        }
+        if line.len() >= max {
+            fail .Protocol { message: "chunked framing line too long" }
+        }
+        line.push_byte(b)
+    }
+}
+
+// Trailer fields are discarded, but must be consumed up to the blank line.
+priv fn skip_trailers(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    loop (left: u64 = 65_536) {
+        let line = read_http_line(mut c, left)?
+        if line.len() == 0 {
+            break
+        }
+        continue(left - line.len())
+    }
+}
+
+priv fn parse_hex(s: str) -> u64 fails { Error } {
+    if s.len() == 0 {
+        fail .Protocol { message: "empty chunk size" }
+    }
+    let n: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break n
+        }
+        let ch = s.byte(i)
+        let v = if ch >= 48 && ch <= 57 {
+            (ch - 48).to_u64()
+        } else if ch >= 97 && ch <= 102 {
+            (ch - 87).to_u64()
+        } else if ch >= 65 && ch <= 70 {
+            (ch - 55).to_u64()
+        } else if ch == 59 && i > 0 {
+            break n
+        } else {
+            fail .Protocol { message: "bad chunk size" }
+        }
+        if n > (std.u64.MAX >> 4) {
+            fail .Protocol { message: "chunk size overflow" }
+        }
+        n = (n << 4) | v
+        continue(i + 1)
+    }
+}
+
+priv fn connection_persists(head: str) -> bool {
+    let lower = std.text.ascii_lower_str(head)
+    let persists = !lower.starts_with("http/1.0")
+    let lines = lower.lines()
+    for line in lines {
+        if !line.starts_with("connection:") {
+            continue
+        }
+        let options = line[11..line.len()].clone().split(",")
+        for item in options {
+            let option = item.trim()
+            if option == "close" {
+                return false
+            }
+            if option == "keep-alive" {
+                persists = true
+            }
+        }
+    }
+    persists
+}
+
+priv fn read_http_response(mut c: Client) -> (u64, str) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let head = read_http_head(mut c)?
+    let status = parse_status(head)?
+    start_http_body(mut c, head)?
+    (status, head)
+}
+
+priv fn start_http_request(mut c: Client, req: [u8]) -> (u64, str) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    require_usable(c)?
+    if c.closed {
+        fail .Io { message: "HTTP connection is closed; reconnect to continue" }
+    }
+    begin_stream(mut c)
+    errdefer mark_broken(mut c)
+    write_all(mut c, req)?
+    read_http_response(mut c)?
+}
+
+// Ping, exec, session checks and inserts only need the body on failure.
+priv fn http_exchange(mut c: Client, req: [u8]) -> (u64, str, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let (status, head) = start_http_request(mut c, req)?
+    let body = read_http_rest(mut c, status == 200)?
+    (status, head, body)
+}
+
+priv fn reject_crlf(value: str) fails { Error } {
+    if value.contains("\r") || value.contains("\n") {
+        fail .Protocol { message: "HTTP header value contains CR or LF" }
+    }
+}
+
+priv fn url_encode(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = value
+    for b in bytes {
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_byte(hex_digit(b >> 4))
+            out.push_byte(hex_digit(b & 0x0f))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn http_session_params(opts: Options) -> str fails { Error } {
+    if opts.session_id.len() == 0 {
+        return ""
+    }
+    reject_crlf(opts.session_id)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("&session_id=")
+    out.push_str(url_encode(opts.session_id))
+    if opts.session_timeout_s > 0 {
+        out.push_str("&session_timeout=")
+        out.push_u64(opts.session_timeout_s)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Rejects names that are malformed or that the server reads as something other than a setting.
+/// These are `.Unsupported` because nothing was sent, so the HTTP connection stays usable.
+priv fn check_http_setting_name(name: str) fails { Error } {
+    if name.len() == 0 {
+        fail .Unsupported { message: "setting name is empty" }
+    }
+    let first = name.byte(0)
+    if first == 46 || (first >= 48 && first <= 57) {
+        fail .Unsupported { message: "setting name must start with a letter or underscore" }
+    }
+    let bytes: [u8] = name
+    for b in bytes {
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 95
+        if !ok {
+            fail .Unsupported { message: "setting name contains invalid characters" }
+        }
+    }
+    // Keep HTTP request controls separate from query settings, regardless of case.
+    let lower = std.text.ascii_lower_str(name)
+    if lower.starts_with("param_") {
+        fail .Unsupported { message: "setting $name uses the reserved param_ prefix; use query_with or exec_with" }
+    }
+    let reserved: Vec<str> = [
+        "query", "database", "default_format", "output_format_native_write_json_as_string",
+        "compress", "decompress", "session_id", "session_timeout", "session_check", "close_session",
+        "user", "password", "quota_key", "role", "query_id", "stacktrace",
+        "buffer_size", "wait_end_of_query", "client_protocol_version"
+    ]
+    if reserved.contains(lower) {
+        fail .Unsupported { message: "setting $name is reserved by the HTTP interface" }
+    }
+}
+
+/// Send only the last occurrence of each setting, preserving its order.
+priv fn http_settings_query(settings: Vec<Setting>) -> str fails { Error } {
+    if settings.len() == 0 {
+        return ""
+    }
+    let last = Map.new<str, u64>()
+    for i in 0..settings.len() {
+        check_http_setting_name(settings[i].name)?
+        last.insert(settings[i].name.clone(), i)
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..settings.len() {
+        let index = last.get_cloned(settings[i].name) ?? fail .Protocol { message: "missing setting" }
+        if i == index {
+            out.push_str("&")
+            out.push_str(url_encode(settings[i].name))
+            out.push_str("=")
+            out.push_str(url_encode(settings[i].value))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// URL parameters from `Options` shared by query, exec, and insert.
+priv fn http_option_params(opts: Options) -> str fails { Error } {
+    let session = http_session_params(opts)?
+    let settings = http_settings_query(opts.settings)?
+    "$session$settings"
+}
+
+priv fn auth_headers(opts: Options) -> str fails { Error } {
+    reject_crlf(opts.user)?
+    reject_crlf(opts.password)?
+    reject_crlf(opts.database)?
+    "X-ClickHouse-User: ${opts.user}\r\nX-ClickHouse-Key: ${opts.password}\r\nX-ClickHouse-Database: ${opts.database}\r\n"
+}
+
+pub fn http_ping(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    require_usable(c)?
+    reject_crlf(c.options.host)?
+    let req = "GET /ping HTTP/1.1\r\nHost: ${c.options.host}:${c.options.port}\r\nConnection: keep-alive\r\n\r\n"
+    start_health_deadline(mut c)
+    let result = try {
+        let (status, _head, body) = http_exchange(mut c, req)?
+        if status != 200 {
+            fail .Server { code: status.to_i32(), name: "HTTP", message: std.text.from_utf8_lossy(body.view_of()) }
+        }
+    }
+    finish_operation(mut c, move result)?
+}
+
+priv fn server_error_from_http(status: u64, head: str, body: Vec<u8>) -> Error {
+    let code_text = header_value(head, "X-ClickHouse-Exception-Code:")
+    let message = std.text.from_utf8_lossy(body.view_of())
+    let code = if code_text.len() > 0 {
+        std.num.parse_u64(code_text) ?? status
+    } else {
+        status
+    }
+    if code == 516 || code == 193 || status == 403 {
+        .Auth { message: message }
+    } else {
+        .Server { code: code.to_i32(), name: "HTTP", message: message }
+    }
+}
+
+priv fn start_http_query(mut c: Client, sql: str, params: Vec<QueryParam>) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    reject_crlf(c.options.host)?
+    let req = std.bytes.Bytes.new()
+    req.push_str("POST /?database=")
+    req.push_str(url_encode(c.options.database))
+    req.push_str("&default_format=Native&output_format_native_write_json_as_string=1")
+    req.push_str(http_option_params(c.options)?)
+    req.push_str(http_param_query(params)?)
+    if c.options.compression {
+        req.push_str("&compress=1")
+    }
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(c.options.host)
+    req.push_str(":")
+    req.push_u64(c.options.port.to_u64())
+    req.push_str("\r\n")
+    req.push_str(auth_headers(c.options)?)
+    req.push_str("Content-Type: text/plain; charset=UTF-8\r\nContent-Length: ")
+    req.push_u64(sql.len())
+    req.push_str("\r\nConnection: keep-alive\r\n\r\n")
+    req.push_str(sql)
+    let (status, head) = start_http_request(mut c, req.view_of())?
+    if status != 200 {
+        let body = read_http_rest(mut c, false)?
+        fail server_error_from_http(status, head, body)
+    }
+    // Both compressed and plain HTTP responses use the decoded input buffer.
+    begin_compress_in(mut c)
+}
+
+priv fn next_http_block(mut c: Client) -> Option<Block> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    loop {
+        check_deadline(c)?
+        while c.plain.len() == c.plain_pos {
+            if !pull_http_plain(mut c)? {
+                end_compress_in(mut c)?
+                finish_http_body(mut c)
+                return .None
+            }
+        }
+        let block = read_block(mut c, 0) catch {
+            e => {
+                // If the block codec rejected a type, the HTTP framing still
+                // tells us how to reach the end of this response safely.
+                if !c.broken {
+                    c.compress_in = false
+                    c.plain.clear()
+                    c.plain_pos = 0
+                    let _ = read_http_rest(mut c, true)?
+                }
+                fail e
+            }
+        }
+        if block.columns.len() > 0 {
+            return .Some(block)
+        }
+    }
+}
+
+pub fn http_query(mut c: Client, sql: str, params: Vec<QueryParam>) -> QueryResult needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    start_http_query(mut c, sql, params)?
+    let blocks: Vec<Block> = []
+    loop {
+        let block = next_http_block(mut c)? ?? break
+        blocks.push(block)
+    }
+    QueryResult { blocks: blocks, progress: empty_progress() }
+}
+
+pub fn http_insert(mut c: Client, table: str, block: Block) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if block.columns.len() == 0 {
+        fail .Decode { message: "INSERT requires at least one column" }
+    }
+    let body_bytes = std.bytes.Bytes.new()
+    write_block(mut body_bytes, block, 0)?
+    let payload = if c.options.compression {
+        compress_frame(METHOD_ZSTD, body_bytes.view_of())?
+    } else {
+        std.bytes.Bytes.into_vec(move body_bytes)
+    }
+    let req = std.bytes.Bytes.new()
+    reject_crlf(c.options.host)?
+    reject_crlf(table)?
+    req.push_str("POST /?database=")
+    req.push_str(url_encode(c.options.database))
+    if c.options.compression {
+        req.push_str("&decompress=1")
+    }
+    req.push_str("&query=INSERT%20INTO%20")
+    req.push_str(url_encode(table))
+    req.push_str("%20FORMAT%20Native")
+    req.push_str(http_option_params(c.options)?)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(c.options.host)
+    req.push_str(":")
+    req.push_u64(c.options.port.to_u64())
+    req.push_str("\r\n")
+    req.push_str(auth_headers(c.options)?)
+    req.push_str("Content-Type: application/octet-stream\r\nContent-Length: ")
+    req.push_u64(payload.len())
+    req.push_str("\r\nConnection: keep-alive\r\n\r\n")
+    req.push_bytes(payload.view_of())
+    start_deadline(mut c)
+    let result = try {
+        let (status, head, resp) = http_exchange(mut c, req.view_of())?
+        if status != 200 {
+            fail server_error_from_http(status, head, resp)
+        }
+    }
+    finish_insert(mut c, move result)?
+}
+
+pub fn http_exec(mut c: Client, sql: str, params: Vec<QueryParam>) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    reject_crlf(c.options.host)?
+    let req = std.bytes.Bytes.new()
+    req.push_str("POST /?database=")
+    req.push_str(url_encode(c.options.database))
+    req.push_str(http_option_params(c.options)?)
+    req.push_str(http_param_query(params)?)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(c.options.host)
+    req.push_str(":")
+    req.push_u64(c.options.port.to_u64())
+    req.push_str("\r\n")
+    req.push_str(auth_headers(c.options)?)
+    req.push_str("Content-Type: text/plain; charset=UTF-8\r\nContent-Length: ")
+    req.push_u64(sql.len())
+    req.push_str("\r\nConnection: keep-alive\r\n\r\n")
+    req.push_str(sql)
+    let (status, head, resp) = http_exchange(mut c, req.view_of())?
+    if status != 200 {
+        fail server_error_from_http(status, head, resp)
+    }
+}

@@ -1,0 +1,183 @@
+namespace clickhouse_blood
+
+priv fn tls_error(message: str) -> Error {
+    .Io { message: message.clone() }
+}
+
+priv fn load_tls_roots(opts: Options) -> tls.TrustStore needs { std.sys.Fs } fails { Error } {
+    if opts.tls_ca_file.len() == 0 {
+        fail .Unsupported { message: "secure connections need Options.tls_ca_file; Blood TLS is unaudited" }
+    }
+    let pem = std.sys.Fs.read_regular_bounded(opts.tls_ca_file, 1_048_576) catch {
+        e => fail io_error(e)
+    }
+    tls.TrustStore.from_pem(pem.view_of()) catch {
+        _ => fail .Io { message: "could not load TLS CA file" }
+    }
+}
+
+priv fn tls_server_name(opts: Options) -> tls.ServerName fails { Error } {
+    let name = if opts.tls_server_name.len() > 0 { opts.tls_server_name.clone() } else { opts.host.clone() }
+    tls.ServerName.parse(name) catch {
+        tls.BadServerName { .. } => fail .Protocol { message: "invalid TLS server name" }
+    }
+}
+
+priv fn tls_seed() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(32) catch {
+        e => fail .Io { message: "random bytes failed" }
+    }
+    if bytes.len() != 32 {
+        fail .Io { message: "random seed was not 32 bytes" }
+    }
+    let seed: [u8; 32] = [0; 32]
+    loop (i: u64 = 0) {
+        if i == 32 {
+            break seed
+        }
+        seed[i] = bytes[i]
+        continue(i + 1)
+    }
+}
+
+priv fn recv_tls_cipher(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    check_deadline(c)?
+    let before = c.tls_rx.len()
+    let got = try std.sys.Net.recv(c.fd, mut c.tls_rx)
+    match got {
+        .Ok(n) => {
+            if n == 0 || c.tls_rx.len() == before {
+                fail .Io { message: "connection closed" }
+            }
+        }
+        .Err(e) => {
+            if e.kind is .WouldBlock {
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                return
+            }
+            fail io_error(e)
+        }
+    }
+}
+
+pub fn start_tls(mut c: Client) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let roots = load_tls_roots(c.options)?
+    let config = tls.ClientConfig {
+        server_name: tls_server_name(c.options)?
+        roots: roots
+        alpn: []
+        sig_schemes: []
+        groups: []
+    }
+    let now = std.sys.Clock.wall()
+    let hs = tls.TlsHandshake.client(move config, tls_seed()?, now)
+    loop (hs: tls.TlsHandshake = hs) {
+        let timed = try check_deadline(c)
+        match timed {
+            .Ok(_) => (),
+            .Err(e) => {
+                let _ = hs.abort()
+                fail e
+            }
+        }
+        let stepped = try hs.step(mut c.tls_rx, mut c.tls_tx)
+        match stepped {
+            .Ok(progress) => {
+                match progress {
+                    tls.Progress.Established { session, peer: _ } => {
+                        let sent = try send_socket(c, c.tls_tx.view_of())
+                        match sent {
+                            .Ok(_) => {
+                                c.tls_tx.clear()
+                                c.tls.push_linear(move session)
+                                return
+                            }
+                            .Err(e) => {
+                                session.abort()
+                                fail e
+                            }
+                        }
+                    }
+                    tls.Progress.NeedMore { hs: waiting } => {
+                        let sent = try send_socket(c, c.tls_tx.view_of())
+                        match sent {
+                            .Ok(_) => c.tls_tx.clear()
+                            .Err(e) => {
+                                let _ = waiting.abort()
+                                fail e
+                            }
+                        }
+                        let got = try recv_tls_cipher(mut c)
+                        match got {
+                            .Ok(_) => continue(waiting)
+                            .Err(e) => {
+                                let _ = waiting.abort()
+                                fail e
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                match e {
+                    tls.Error.Cert { fault: _, depth } => fail .Io { message: "TLS certificate rejected at depth $depth" }
+                    tls.Error.Alert { code, at: _ } => fail .Io { message: "TLS alert $code" }
+                    tls.Error.Protocol { rule: _, at: _ } => fail .Io { message: "TLS protocol error" }
+                    tls.Error.Truncated { at: _ } => fail .Io { message: "TLS handshake truncated" }
+                    tls.Error.Io { fault: _ } => fail .Io { message: "TLS handshake io error" }
+                    tls.Error.Disabled => fail .Io { message: "TLS is disabled" }
+                }
+            }
+        }
+    }
+}
+
+priv fn tls_session(mut c: Client) -> tls.Session fails { Error } {
+    c.tls.pop_linear() catch {
+        std.NotFound { .. } => fail .Protocol { message: "TLS session is missing" }
+    }
+}
+
+pub fn tls_write_all(mut c: Client, plain: [u8]) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let session = tls_session(mut c)?
+    let need = tls.sealed_len(plain.len())
+    c.tls_tx.reserve(need)
+    let sealed = session.seal(plain, mut c.tls_tx)
+    c.tls.push_linear(move session)
+    match sealed {
+        .Ok(_) => {
+            send_socket(c, c.tls_tx.view_of())?
+            c.tls_tx.clear()
+        }
+        .Err(_) => fail tls_error("TLS write failed")
+    }
+}
+
+pub fn tls_recv_plain(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    loop {
+        check_deadline(c)?
+        let session = tls_session(mut c)?
+        let opened = if c.chunk_recv {
+            try session.open(mut c.tls_rx, mut c.wire, mut c.tls_tx)
+        } else {
+            try session.open(mut c.tls_rx, mut c.buf, mut c.tls_tx)
+        }
+        c.tls.push_linear(move session)
+        match opened {
+            .Ok(what) => {
+                if c.tls_tx.len() > 0 {
+                    send_socket(c, c.tls_tx.view_of())?
+                    c.tls_tx.clear()
+                }
+                match what {
+                    tls.Opened.Data => return
+                    tls.Opened.Handled => continue
+                    tls.Opened.NeedMore => recv_tls_cipher(mut c)?
+                    tls.Opened.PeerClosed => fail .Io { message: "connection closed" }
+                }
+            }
+            .Err(_) => fail tls_error("TLS read failed")
+        }
+    }
+}
+

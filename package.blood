@@ -1,0 +1,10 @@
+Package {
+    name: "clickhouse_blood"
+    version: "0.1.0"
+    caps: [.Net, .Clock, .Random, .Env, .Fs]
+    test_caps: [.Stdio]
+    deps: [
+        Dep { name: "lz4", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,69 @@
+namespace clickhouse_blood
+
+/// Continue requests the next block. Stop drains the response without further
+/// callbacks. Cancel returns immediately and retires the connection.
+@derive(Copy)
+pub enum StreamControl {
+    Continue
+    Stop
+    Cancel
+}
+
+/// Visits each nonempty data block in order. Blocks are borrowed for the
+/// callback. Only a successful return indicates the query completed or the
+/// visitor stopped it. HTTP does not report progress packets.
+pub fn Client.stream(mut c: Client, sql: str, visit: Block -> StreamControl from { visit } fails E) -> Progress needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error, E } {
+    c.stream_with(sql, [], visit)?
+}
+
+/// Like stream, with typed SQL parameters. A visitor failure is propagated
+/// immediately and makes the connection ineligible for reuse.
+pub fn Client.stream_with(mut c: Client, sql: str, params: Vec<QueryParam>, visit: Block -> StreamControl from { visit } fails E) -> Progress needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error, E } {
+    prepare_query(mut c, params)?
+    defer reset_query_state(mut c)?
+    let started = match c.protocol {
+        Protocol.Native => try start_native_query(mut c, sql, params)
+        Protocol.Http => try start_http_query(mut c, sql, params)
+    }
+    if started is .Err(e) {
+        if error_breaks_connection(c, e) {
+            mark_broken(mut c)
+        }
+        fail e
+    }
+
+    let progress = empty_progress()
+    let stopped = false
+    loop {
+        let next = match c.protocol {
+            Protocol.Native => try next_native_block(mut c, mut progress)
+            Protocol.Http => try next_http_block(mut c)
+        }
+        let block = match next {
+            .Ok(.None) => break
+            .Ok(.Some(data)) => data
+            .Err(e) => {
+                if error_breaks_connection(c, e) {
+                    mark_broken(mut c)
+                }
+                fail e
+            }
+        }
+        if stopped || block.rows == 0 {
+            continue
+        }
+        let action = {
+            errdefer mark_broken(mut c)
+            visit(block)?
+        }
+        match action {
+            .Continue => ()
+            .Stop => { stopped = true }
+            .Cancel => {
+                mark_broken(mut c)
+                break
+            }
+        }
+    }
+    progress
+}

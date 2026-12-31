@@ -1,0 +1,139 @@
+namespace clickhouse_blood
+
+@tag("soak")
+@timeout(ms: 120000)
+test "native soak queries inserts and recovery" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        client.exec("DROP TABLE IF EXISTS clickhouse_blood_soak")?
+        client.exec("CREATE TABLE clickhouse_blood_soak (id UInt64, name String) ENGINE = Memory")?
+        loop (i: u64 = 0) {
+            if i >= 200 {
+                break
+            }
+            let result = client.query("SELECT $i")?
+            assert result.first_value()?.as_u64()? == i
+            if i % 25 == 0 {
+                client.ping()?
+                let failed = try client.query("SELECT missing_clickhouse_blood_soak")
+                assert failed.is_err()
+            }
+            continue(i + 1)
+        }
+        loop (i: u64 = 0) {
+            if i >= 40 {
+                break
+            }
+            client.exec("INSERT INTO clickhouse_blood_soak VALUES ($i, 'soak')")?
+            continue(i + 1)
+        }
+        let counted = client.query("SELECT count() FROM clickhouse_blood_soak")?
+        assert counted.first_value()?.as_u64()? == 40
+        client.exec("DROP TABLE clickhouse_blood_soak")?
+    }
+}
+
+@tag("soak")
+@timeout(ms: 120000)
+test "http soak queries and recovery" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        loop (i: u64 = 0) {
+            if i >= 80 {
+                break
+            }
+            let result = client.query("SELECT $i")?
+            assert result.first_value()?.as_u64()? == i
+            if i % 20 == 0 {
+                client.ping()?
+                let failed = try client.query("SELECT missing_clickhouse_blood_soak")
+                assert failed.is_err()
+            }
+            continue(i + 1)
+        }
+    }
+}
+
+@tag("soak")
+@timeout(ms: 120000)
+test "native pool soak" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let pool = Pool.open(Options.local_native(), 2)
+        defer pool.close()
+        loop (i: u64 = 0) {
+            if i >= 40 {
+                break
+            }
+            let client = pool.acquire()?
+            let queried = try client.query("SELECT $i")
+            match queried {
+                .Ok(result) => {
+                    let got = try result.first_value()
+                    match got {
+                        .Ok(value) => {
+                            let number = try value.as_u64()
+                            pool.release(move client)
+                            match number {
+                                .Ok(n) => assert n == i
+                                .Err(e) => fail e
+                            }
+                        }
+                        .Err(e) => {
+                            client.close()
+                            fail e
+                        }
+                    }
+                }
+                .Err(e) => {
+                    client.close()
+                    fail e
+                }
+            }
+            continue(i + 1)
+        }
+    }
+}
+
+@tag("bench")
+@timeout(ms: 60000)
+test "native select benchmark" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let started = std.sys.Clock.now()
+        loop (i: u64 = 0) {
+            if i >= 100 {
+                break
+            }
+            let result = client.query("SELECT 1")?
+            assert result.first_value()?.as_u64()? == 1
+            continue(i + 1)
+        }
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed > 0
+        std.sys.Stdio.eprintln("native queries=100 ns=$elapsed")
+    }
+}
+
+@tag("bench")
+@timeout(ms: 60000)
+test "http select benchmark" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio } {
+        let client = connect(Options.local_http())?
+        defer client.close()
+        let started = std.sys.Clock.now()
+        loop (i: u64 = 0) {
+            if i >= 50 {
+                break
+            }
+            let result = client.query("SELECT 1")?
+            assert result.first_value()?.as_u64()? == 1
+            continue(i + 1)
+        }
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed > 0
+        std.sys.Stdio.eprintln("http queries=50 ns=$elapsed")
+    }
+}

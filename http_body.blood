@@ -1,0 +1,160 @@
+namespace clickhouse_blood
+
+// HTTP transfer boundaries are independent of ClickHouse compression frames
+// and Native blocks. The socket buffer holds framing, plain holds block data.
+@derive(Copy)
+priv enum HttpBody {
+    Idle
+    Fixed { left: u64 }
+    Chunked { left: u64, crlf: bool }
+    UntilClose
+    Done
+}
+
+priv fn start_http_body(mut c: Client, head: str) fails { Error } {
+    if !connection_persists(head) {
+        c.closed = true
+    }
+    let encoding = std.text.ascii_lower_str(header_value(head, "Transfer-Encoding:"))
+    let length = header_value(head, "Content-Length:")
+    if encoding.contains("chunked") {
+        c.http_body = .Chunked { left: 0, crlf: false }
+    } else if length.len() > 0 {
+        let n = std.num.parse_u64(length) catch {
+            std.Malformed { .. } => fail .Protocol { message: "bad Content-Length" }
+            std.Overflow { .. } => fail .Protocol { message: "Content-Length overflow" }
+        }
+        c.http_body = .Fixed { left: n }
+    } else {
+        c.closed = true
+        c.http_body = .UntilClose
+    }
+}
+
+priv fn finish_http_body(mut c: Client) {
+    // No requests are pipelined. Extra bytes cannot belong to another response.
+    if remaining(c) > 0 {
+        c.closed = true
+    }
+    c.http_body = .Idle
+    compact(mut c)
+}
+
+// Framing always comes from the socket, even inside a compressed block read.
+priv fn read_http_byte(mut c: Client) -> u8 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    ensure_raw(mut c, 1)?
+    let b = c.buf.view_of()[c.pos]
+    c.pos += 1
+    compact(mut c)
+    b
+}
+
+priv fn next_chunk_size(mut c: Client, crlf: bool) -> u64 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if crlf {
+        let cr = read_http_byte(mut c)?
+        let lf = read_http_byte(mut c)?
+        if cr != 13 || lf != 10 {
+            fail .Protocol { message: "chunk missing CRLF" }
+        }
+    }
+    let line = read_http_line(mut c, 4096)?
+    let text = line.to_str() catch {
+        std.Malformed { .. } => fail .Protocol { message: "chunk size is not utf8" }
+    }
+    let size = parse_hex(text.trim())?
+    if size > MAX_STRING {
+        fail .Protocol { message: "HTTP chunk too large" }
+    }
+    if size == 0 {
+        skip_trailers(mut c)?
+    }
+    size
+}
+
+// Append at most one contiguous piece. Never wait for the rest of a large
+// Content-Length or chunk before making the first complete block available.
+priv fn read_http_part(mut c: Client, mut out: std.bytes.Bytes, max: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let limit = match c.http_body {
+        .Idle => fail .Protocol { message: "no HTTP body in progress" }
+        .Done => return false
+        .Fixed { left } => left
+        .Chunked { left, crlf } => if left == 0 { next_chunk_size(mut c, crlf)? } else { left }
+        .UntilClose => {
+            if remaining(c) == 0 && !c.memory_only {
+                let _ = recv_until_close(mut c)?
+            }
+            remaining(c)
+        }
+    }
+    if limit == 0 {
+        c.http_body = .Done
+        return false
+    }
+    ensure_raw(mut c, 1)?
+    let available = remaining(c)
+    let take = if available > limit { limit } else { available }
+    let n = if take > max { max } else { take }
+    out.push_bytes(c.buf.view_of()[c.pos..c.pos + n])
+    c.pos += n
+    compact(mut c)
+    if c.http_body is .Chunked { .. } {
+        c.http_body = .Chunked { left: limit - n, crlf: true }
+    } else if c.http_body is .Fixed { .. } {
+        c.http_body = .Fixed { left: limit - n }
+    }
+    true
+}
+
+priv fn read_http_rest(mut c: Client, discard: bool) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    errdefer mark_broken(mut c)
+    let out = std.bytes.Bytes.new()
+    while read_http_part(mut c, mut out, 65_536)? {
+        if discard {
+            out.clear()
+        } else if out.len() > MAX_STRING {
+            fail .Decode { message: "HTTP error body exceeds limit" }
+        }
+    }
+    finish_http_body(mut c)
+    out.into_vec()
+}
+
+priv fn pull_http_frame(mut c: Client) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let frame = std.bytes.Bytes.new()
+    while frame.len() < 25 {
+        if !read_http_part(mut c, mut frame, 25 - frame.len())? {
+            if frame.len() == 0 {
+                return false
+            }
+            fail .Decode { message: "truncated HTTP compression header" }
+        }
+    }
+    let frame_len = compressed_frame_len(frame.view_of())?
+    while frame.len() < frame_len {
+        if !read_http_part(mut c, mut frame, frame_len - frame.len())? {
+            fail .Decode { message: "truncated HTTP compression frame" }
+        }
+    }
+    let plain = decompress_frame(frame.view_of())?
+    append_plain(mut c, move plain)
+    true
+}
+
+priv fn pull_http_plain(mut c: Client) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let pulled = if c.options.compression {
+        try pull_http_frame(mut c)
+    } else {
+        compact_plain(mut c)
+        let plain = std.mem.replace(mut c.plain, std.bytes.Bytes.new())
+        let part = try read_http_part(mut c, mut plain, 65_536)
+        c.plain = plain
+        part
+    }
+    match pulled {
+        .Ok(more) => more
+        .Err(e) => {
+            mark_broken(mut c)
+            fail e
+        }
+    }
+}

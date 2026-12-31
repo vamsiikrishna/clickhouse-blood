@@ -1,0 +1,162 @@
+namespace clickhouse_blood
+
+// Longer than the 23-byte inline limit, so every clone allocates.
+priv fn long_text(tag: str, i: u64) -> str {
+    "$tag-$i-abcdefghijklmnopqrstuvwxyz0123456789"
+}
+
+priv fn long_pairs(rows: u64) -> Vec<Value> {
+    let values: Vec<Value> = []
+    loop (i: u64 = 0) {
+        if i >= rows {
+            break
+        }
+        values.push(.Tuple { values: [.Str { value: long_text("a", i) }, .Str { value: long_text("b", i) }] })
+        continue(i + 1)
+    }
+    values
+}
+
+/// Heap allocations made while decoding `rows` tuples; also checks the decoded values.
+priv fn tuple_decode_allocs(mut c: Client, rows: u64) -> u64 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let type_name = "Tuple(String, String)"
+    let written = long_pairs(rows)
+    let out = std.bytes.Bytes.new()
+    write_column_values_layout(mut out, type_name, written, CLIENT_REVISION, false)?
+    load_memory(mut c, out.view_of())
+    let before = std.perf.heap_allocs()
+    let got = read_column_values_layout(mut c, type_name, rows, CLIENT_REVISION, false)?
+    let after = std.perf.heap_allocs()
+    if remaining(c) != 0 || !values_equal_list(got, written) {
+        fail .Decode { message: "tuple round trip mismatch" }
+    }
+    after - before
+}
+
+priv fn result_of(blocks: Vec<Block>) -> QueryResult {
+    QueryResult { blocks: blocks.clone(), progress: empty_progress() }
+}
+
+priv fn first_value_error(r: QueryResult) -> str {
+    let got = try r.first_value()
+    match got {
+        .Ok(_) => "ok"
+        .Err(e) => e.message()
+    }
+}
+
+test "tuple decode allocations grow linearly with rows" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let client = connect(Options.local_native())?
+        defer client.close()
+        let small = tuple_decode_allocs(mut client, 200)?
+        let large = tuple_decode_allocs(mut client, 400)?
+        // Twice the rows is about twice the work; cloning whole streams per row is four times.
+        assert large < small * 3
+    }
+}
+
+test "tuple decode keeps row and element order through nesting" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let values: Vec<Value> = [
+            .Tuple { values: [.UInt { value: 1 }, .Tuple { values: [.Str { value: "a" }, .Null] }, .Array { values: [.Int { value: -1 }, .Int { value: -2 }] }] }
+            .Tuple { values: [.UInt { value: 2 }, .Tuple { values: [.Str { value: "b" }, .UInt { value: 8 }] }, .Array { values: [] }] }
+            .Tuple { values: [.UInt { value: 3 }, .Tuple { values: [.Str { value: "" }, .UInt { value: 9 }] }, .Array { values: [.Int { value: -3 }] }] }
+        ]
+        assert block_round_trips("Tuple(id UInt64, t Tuple(String, Nullable(UInt8)), xs Array(Int32))", values)?
+
+        let empty: Vec<Value> = [.Tuple { values: [] }, .Tuple { values: [] }]
+        assert block_round_trips("Tuple()", empty)?
+    }
+}
+
+test "array decode keeps empty rows and nested tuples" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let gaps: Vec<Value> = [
+            .Array { values: [] }
+            .Array { values: [] }
+            .Array { values: [.Str { value: long_text("x", 1) }, .Null] }
+            .Array { values: [] }
+            .Array { values: [.Str { value: long_text("y", 2) }] }
+            .Array { values: [] }
+            .Array { values: [] }
+        ]
+        assert block_round_trips("Array(Nullable(String))", gaps)?
+
+        let all_empty: Vec<Value> = [.Array { values: [] }, .Array { values: [] }]
+        assert block_round_trips("Array(String)", all_empty)?
+
+        let pairs: Vec<Value> = [
+            .Array { values: long_pairs(3) }
+            .Array { values: [] }
+            .Array { values: long_pairs(2) }
+        ]
+        assert block_round_trips("Array(Tuple(String, String))", pairs)?
+
+        let deep: Vec<Value> = [
+            .Array { values: [.Array { values: [] }, .Array { values: [.UInt { value: 1 }, .UInt { value: 2 }] }] }
+            .Array { values: [] }
+            .Array { values: [.Array { values: [.UInt { value: 3 }] }, .Array { values: [] }] }
+        ]
+        assert block_round_trips("Array(Array(UInt8))", deep)?
+    }
+}
+
+test "array decode rejects offsets that go backwards" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let middle = std.bytes.Bytes.new()
+        middle.push_u64_le(2)
+        middle.push_u64_le(1)
+        middle.push_u64_le(3)
+        middle.push_byte(7)
+        middle.push_byte(8)
+        middle.push_byte(9)
+        let dips = try decode_column(middle.view_of(), "Array(UInt8)", 3, false)
+        assert dips.is_err()
+
+        // The first offset points past the items the last one allows.
+        let past = std.bytes.Bytes.new()
+        past.push_u64_le(5)
+        past.push_u64_le(1)
+        past.push_byte(7)
+        let overshoots = try decode_column(past.view_of(), "Array(UInt8)", 2, false)
+        assert overshoots.is_err()
+    }
+}
+
+test "first value skips blocks without rows or columns" {
+    let header = Block { rows: 0, columns: [Column { name: "s", type_name: "String", values: [] }] }
+    let bare = Block { rows: 0, columns: [] }
+    let data = Block {
+        rows: 2
+        columns: [
+            Column { name: "s", type_name: "String", values: [.Str { value: "first" }, .Str { value: "second" }] }
+            Column { name: "n", type_name: "UInt8", values: [.UInt { value: 1 }, .UInt { value: 2 }] }
+        ]
+    }
+    let found = result_of([header.clone(), bare.clone(), data])
+    assert found.first_value()?.as_str()? == "first"
+    // The result is only borrowed, so it can be read again.
+    assert found.first_value()?.as_str()? == "first"
+    assert found.row_count() == 2
+
+    assert first_value_error(result_of([])) == "empty result"
+    assert first_value_error(result_of([header, bare])) == "no rows"
+    let short = Block { rows: 1, columns: [Column { name: "s", type_name: "String", values: [] }] }
+    assert first_value_error(result_of([short])) == "no rows"
+}
+
+test "first value does not clone the block" {
+    let block = Block {
+        rows: 500
+        columns: [Column { name: "t", type_name: "Tuple(String, String)", values: long_pairs(500) }]
+    }
+    let result = result_of([block.clone()])
+    let before = std.perf.heap_allocs()
+    let first = result.first_value()?
+    let after = std.perf.heap_allocs()
+    let expect: Value = .Tuple { values: [.Str { value: long_text("a", 0) }, .Str { value: long_text("b", 0) }] }
+    assert values_equal(first, expect)
+    // One cell needs a few allocations; the block holds over a thousand.
+    assert after - before < 50
+}

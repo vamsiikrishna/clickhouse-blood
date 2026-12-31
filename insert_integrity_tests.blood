@@ -1,0 +1,62 @@
+namespace clickhouse_blood
+
+priv fn check_insert_integrity(opts: Options) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let client = connect(opts)?
+    defer client.close()
+    if opts.protocol is .Http {
+        let _ = client.start_session()?
+    }
+    client.exec("CREATE TEMPORARY TABLE ch_integrity (n UInt8, amount Decimal(9, 2), payload String, label LowCardinality(String))")?
+    let block = Block {
+        rows: 1
+        columns: [
+            Column { name: "n", type_name: "UInt8", values: [.UInt { value: 255 }] }
+            Column { name: "amount", type_name: "Decimal(9, 2)", values: [.Decimal { unscaled: "-1230", scale: 2 }] }
+            Column { name: "payload", type_name: "String", values: [.Bytes { value: [255, 0, 254] }] }
+            Column { name: "label", type_name: "LowCardinality(String)", values: [.Bytes { value: [128, 0] }] }
+        ]
+    }
+    // A local error must neither write a partial block nor poison the session.
+    let no_columns = try client.insert("ch_integrity", Block { rows: 0, columns: [] })
+    assert no_columns.is_err()
+    let invalid = block.clone()
+    invalid.rows = 2
+    let wrong_rows = try client.insert("ch_integrity", invalid)
+    assert wrong_rows.is_err()
+    invalid = block.clone()
+    invalid.columns[0].values[0] = .UInt { value: 256 }
+    let overflow = try client.insert("ch_integrity", invalid)
+    assert overflow.is_err()
+    invalid.columns[0].values[0] = .Null
+    let bad_null = try client.insert("ch_integrity", invalid)
+    assert bad_null.is_err()
+    invalid = block.clone()
+    invalid.columns[1].values[0] = .Decimal { unscaled: "123", scale: 1 }
+    let bad_scale = try client.insert("ch_integrity", invalid)
+    assert bad_scale.is_err()
+    client.ping()?
+    assert client.query("SELECT count() FROM ch_integrity")?.first_value()?.as_u64()? == 0
+
+    client.insert("ch_integrity", block)?
+    let result = client.query("SELECT count() FROM ch_integrity WHERE n = 255 AND amount = -12.30 AND hex(payload) = 'FF00FE' AND hex(label) = '8000'")?
+    assert result.first_value()?.as_u64()? == 1
+    let payload = client.query("SELECT payload FROM ch_integrity")?.first_value()?
+    assert values_equal(payload, .Bytes { value: [255, 0, 254] })
+    let label = client.query("SELECT label FROM ch_integrity")?.first_value()?
+    assert values_equal(label, .Bytes { value: [128, 0] })
+    client.ping()?
+}
+
+test "native insert integrity with and without compression" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        check_insert_integrity(Options.local_native())?
+        check_insert_integrity(Options.with_compression(Options.local_native(), true))?
+    }
+}
+
+test "http insert integrity with and without compression" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        check_insert_integrity(Options.local_http())?
+        check_insert_integrity(Options.with_compression(Options.local_http(), true))?
+    }
+}

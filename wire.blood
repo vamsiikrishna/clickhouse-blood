@@ -1,0 +1,111 @@
+namespace clickhouse_blood
+
+pub const CLIENT_REVISION: u64 = 54502
+pub const CLIENT_NAME: str = "clickhouse-blood"
+pub const CLIENT_VERSION_MAJOR: u64 = 0
+pub const CLIENT_VERSION_MINOR: u64 = 1
+pub const CLIENT_VERSION_PATCH: u64 = 0
+
+pub const MAX_STRING: u64 = 1_073_741_824
+pub const MAX_HELLO_STRING: u64 = 65_536
+pub const MAX_BLOCK_ROWS: u64 = 16_777_216
+pub const MAX_BLOCK_COLS: u64 = 65_536
+
+priv fn u32_le_at(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn u64_le_at(bytes: [u8], at: u64) -> u64 {
+    u32_le_at(bytes, at).to_u64() | (u32_le_at(bytes, at + 4).to_u64() << 32)
+}
+
+pub fn write_varuint(mut out: std.bytes.Bytes, value: u64) {
+    loop (n: u64 = value) {
+        let byte = (n & 0x7f).to_u8()
+        if n < 128 {
+            out.push_byte(byte)
+            break
+        } else {
+            out.push_byte(byte | 0x80)
+            continue(n >> 7)
+        }
+    }
+}
+
+pub fn write_string(mut out: std.bytes.Bytes, value: str) {
+    write_varuint(mut out, value.len())
+    out.push_str(value)
+}
+
+pub fn write_bytes_string(mut out: std.bytes.Bytes, value: [u8]) {
+    write_varuint(mut out, value.len())
+    out.push_bytes(value)
+}
+
+pub fn write_u8(mut out: std.bytes.Bytes, value: u8) {
+    out.push_byte(value)
+}
+
+pub fn write_i32_le(mut out: std.bytes.Bytes, value: i32) {
+    out.push_u32_le(std.i32.cast_unsigned(value))
+}
+
+pub fn write_i64_le(mut out: std.bytes.Bytes, value: i64) {
+    out.push_u64_le(std.i64.cast_unsigned(value))
+}
+
+pub fn hex_digit(n: u8) -> u8 {
+    if n < 10 {
+        48 + n
+    } else {
+        87 + n
+    }
+}
+
+pub fn uuid_v4(bytes: [u8]) -> str fails { Error } {
+    if bytes.len() != 16 {
+        fail .Decode { message: "uuid needs 16 bytes" }
+    }
+    // RFC 4122 variant and version bits.
+    let b6 = (bytes[6] & 0x0f) | 0x40
+    let b8 = (bytes[8] & 0x3f) | 0x80
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i == 16 {
+            break
+        }
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte(45)
+        }
+        let raw = if i == 6 {
+            b6
+        } else if i == 8 {
+            b8
+        } else {
+            bytes[i]
+        }
+        out.push_byte(hex_digit(raw >> 4))
+        out.push_byte(hex_digit(raw & 0x0f))
+        continue(i + 1)
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail .Decode { message: "uuid utf8" }
+    }
+}
+
+test "varuint encodes 300" {
+    let buf = std.bytes.Bytes.new()
+    write_varuint(mut buf, 300)
+    let v = buf.view_of()
+    assert v.len() == 2
+    assert v[0] == 0xac
+    assert v[1] == 0x02
+}
+
+test "string encodes empty" {
+    let buf = std.bytes.Bytes.new()
+    write_string(mut buf, "")
+    let v = buf.view_of()
+    assert v.len() == 1
+    assert v[0] == 0
+}
